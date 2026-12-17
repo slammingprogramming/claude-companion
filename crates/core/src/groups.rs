@@ -29,12 +29,13 @@
 //!   would resurrect whatever Desktop flushed last); every byte outside the spliced value stays.
 
 use crate::ctx::Ctx;
+use crate::dblock::{DbLock, HeldElsewhere};
 use crate::desktop;
 use crate::fsx;
 use crate::model::Surface;
 use crate::scan;
 use anyhow::{anyhow, bail, Context as _, Result};
-use rusty_leveldb::{LdbIterator, Options, StatusCode, WriteBatch, DB};
+use rusty_leveldb::{LdbIterator, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -659,13 +660,20 @@ impl Origin {
 
 /// How every database is opened: never created, and with no info log. The crate would otherwise
 /// rename `LOG` to `LOG.old` and start a new `LOG` before it even takes the lock.
-fn options() -> Options {
+///
+/// With `held`, the caller holds the database's [`DbLock`] and the crate must leave locking alone
+/// (see `dblock`); without it, the crate takes its own lock, as for a private copy.
+fn options(held: bool) -> Options {
     let sink = rusty_leveldb::infolog::Logger(Box::new(std::io::sink()));
-    Options {
+    let mut options = Options {
         create_if_missing: false,
         log: Some(std::rc::Rc::new(std::cell::RefCell::new(sink))),
         ..Options::default()
+    };
+    if held {
+        options.env = std::rc::Rc::new(Box::new(HeldElsewhere::new()));
     }
+    options
 }
 
 fn read_origin(db: &mut DB, origin: &str) -> Result<Origin> {
@@ -689,7 +697,7 @@ fn read_origin(db: &mut DB, origin: &str) -> Result<Origin> {
 }
 
 fn open_db(dir: &Path) -> Result<DB> {
-    DB::open(dir, options()).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
+    DB::open(dir, options(false)).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
 }
 
 /// Copy a database directory without its lock file and without what a cut-short restore staged.
@@ -764,47 +772,6 @@ fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// An exclusive hold on the lock file of the database in `dir`: `None` while someone else holds
-/// it. On Windows our lock is the one Chromium takes (`LockFileEx` and `LockFile` exclude each
-/// other), so it is a real hold. On Linux and macOS ours is `flock` (as is the crate's own), while
-/// Chromium locks `LOCK` with `fcntl`, which `flock` does not see: there a record lock held
-/// elsewhere is asked about as well, which tells only about that moment.
-fn hold_db_lock(dir: &Path) -> Result<Option<fs::File>> {
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("LOCK"))?;
-    if !crate::apply::os_lock::try_lock(&file)? {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    match crate::apply::os_lock::record_locked_elsewhere(&file) {
-        Ok(false) => {}
-        Ok(true) => {
-            crate::apply::os_lock::unlock(&file);
-            return Ok(None);
-        }
-        Err(e) => {
-            crate::apply::os_lock::unlock(&file);
-            return Err(e.into());
-        }
-    }
-    Ok(Some(file))
-}
-
-/// Whether nobody holds the lock of the database in `dir` ([`hold_db_lock`]), asked before the
-/// database is opened in place: the crate's open touches files before it locks, does not tell a
-/// lock another process holds on Windows from any other error, and on Linux and macOS takes a
-/// `flock` that does not see Chromium's `fcntl` lock at all. A lock that cannot be checked counts
-/// as held.
-fn db_unlocked(dir: &Path) -> std::result::Result<(), String> {
-    match hold_db_lock(dir) {
-        Ok(Some(file)) => {
-            crate::apply::os_lock::unlock(&file);
-            Ok(())
-        }
-        Ok(None) => Err("Local Storage is in use (has Claude started?)".into()),
-        Err(e) => Err(format!("cannot check the lock of Local Storage ({e:#})")),
-    }
 }
 
 fn json_of(origin: &Origin, name: &str) -> Option<Value> {
@@ -1284,38 +1251,40 @@ enum Left {
 }
 
 /// Put `ops` into the database in `dir` and check they read back. `closed` says whether Claude
-/// is surely closed, asked right before the database is opened in place and before a backup is
-/// put back.
+/// is surely closed.
 ///
-/// The backup is put back only after this run opened the database (holding its lock) and tried a
-/// write, and only while it can take the lock again: a database it could not open is someone
-/// else's, Claude's above all, and is left alone.
+/// The run takes the database's lock first ([`DbLock`]) and keeps it until it is done, the restore
+/// after a failed write included. A Claude that is running holds that lock, so it is refused; a
+/// Claude that starts later finds it held. `closed` is asked after the lock is taken, so a
+/// Claude that starts between the two is caught as well.
+///
+/// Holding the lock is also what makes a restore safe: nobody else can have the database open, so
+/// whatever this run did to it, whether the open, the write or the read-back failed, can be undone
+/// from the backup.
 fn write_db(
     dir: &Path,
     ops: &[(Vec<u8>, Vec<u8>)],
     backup: &Path,
     closed: &dyn Fn() -> bool,
 ) -> std::result::Result<(), (Left, anyhow::Error)> {
-    if !closed() {
-        return Err((Left::Untouched, anyhow!("Claude started; Local Storage was not opened")));
-    }
-    if let Err(why) = db_unlocked(dir) {
-        return Err((Left::Untouched, anyhow!("{why}; nothing was written")));
-    }
-    let db = match DB::open(dir, options()) {
-        Ok(db) => db,
-        Err(e) if matches!(e.code, StatusCode::LockError | StatusCode::AlreadyExists) => {
+    let lock = match DbLock::try_acquire(dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
             return Err((
                 Left::Untouched,
                 anyhow!("Local Storage is in use (has Claude started?); nothing was written"),
             ))
         }
-        // Opening may have recovered (written) part of the database before it failed, so it is
-        // neither known to be untouched nor ours to put back.
-        Err(e) => return Err((Left::Unknown, anyhow!("cannot open Local Storage at {}: {e}", dir.display()))),
+        Err(e) => {
+            return Err((Left::Untouched, anyhow!("cannot take the lock of Local Storage ({e}); nothing was written")))
+        }
     };
-    let attempt = move || -> Result<()> {
-        let mut db = db;
+    if !closed() {
+        return Err((Left::Untouched, anyhow!("Claude started; Local Storage was not opened")));
+    }
+    let attempt = || -> Result<()> {
+        let mut db =
+            DB::open(dir, options(true)).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))?;
         let mut batch = WriteBatch::default();
         for (k, v) in ops {
             batch.put(k, v);
@@ -1324,8 +1293,8 @@ fn write_db(
         db.flush().map_err(|e| anyhow!("cannot flush Local Storage: {e}"))?;
         db.close().map_err(|e| anyhow!("cannot close Local Storage: {e}"))?;
         drop(db);
-        db_unlocked(dir).map_err(|why| anyhow!("{why}; what was written was not read back"))?;
-        let mut db = open_db(dir)?;
+        let mut db = DB::open(dir, options(true))
+            .map_err(|e| anyhow!("cannot reopen Local Storage at {}: {e}", dir.display()))?;
         for (k, v) in ops {
             if db.get(k).as_deref() != Some(v.as_slice()) {
                 bail!("what was written did not read back");
@@ -1335,17 +1304,19 @@ fn write_db(
         Ok(())
     };
     let Err(e) = attempt() else { return Ok(()) };
+    // Still ours: the lock was never let go.
     let put_back = || -> Result<()> {
         if !closed() {
             bail!("Claude started");
         }
-        let Some(_lock) = hold_db_lock(dir).ok().flatten() else { bail!("Local Storage is in use") };
         restore_db_dir(backup, dir)
     };
-    match put_back() {
+    let result = match put_back() {
         Ok(()) => Err((Left::PutBack, e.context("Local Storage was put back as it was"))),
         Err(r) => Err((Left::Unknown, e.context(format!("and Local Storage was not put back ({r:#})")))),
-    }
+    };
+    drop(lock);
+    result
 }
 
 /// Keep the backup of a run whose write failed, under a name the backup rotation never removes
@@ -1872,20 +1843,22 @@ mod tests {
         [map_key_prefix(ORIGIN), encode_string(name)].concat()
     }
 
-    /// Claude starts between the check and the open, and holds the database (its lock) and writes
-    /// to it: the run fails without touching it, and its copy from before (of a database it never
-    /// changed) is not kept among the backups.
+    /// Claude starts after the last check and holds the database (its lock) and writes to it: the
+    /// run is refused the lock, fails without touching the database, and its copy from before (of a
+    /// database it never changed) is not kept among the backups.
     #[test]
     fn a_database_someone_else_holds_is_never_put_back() {
         let scopes = names(&["a/o", "b/o"]);
         let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        // The database is Claude's from here on; the checks before the run said it was closed.
         let claude = std::cell::RefCell::new(DB::open(&fx.target.leveldb, Options::default()).unwrap());
         let claude_writes = || {
             claude.borrow_mut().put(&key_of("written-by-claude"), &encode_string("yes")).unwrap();
             claude.borrow_mut().flush().unwrap();
-            true // the check said closed: the race
+            true
         };
-        let err = run_guarded(&fx.target, &scopes, false, &claude_writes).unwrap_err();
+        assert!(claude_writes());
+        let err = run_guarded(&fx.target, &scopes, false, &|| true).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("nothing was written"), "{msg}");
         claude.into_inner().close().unwrap();
@@ -1898,8 +1871,8 @@ mod tests {
         assert!(!fx.target.state.join("groups-base.json").exists(), "no base for a merge that did not land");
     }
 
-    /// A lock someone else holds is seen with our own lock call before the database is opened, so
-    /// not one of its files changes: not `LOG` (the crate renames it on open), not `LOCK`.
+    /// A lock someone else holds is met before the database is opened, so not one of its files
+    /// changes: not `LOG` (the crate renames it on open), not `LOCK`.
     #[test]
     fn a_held_lock_is_seen_before_anything_is_opened() {
         let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
@@ -1924,10 +1897,7 @@ mod tests {
                 .collect()
         };
         assert!(all().contains_key("LOG"));
-        let held = hold_db_lock(dir).unwrap().expect("free");
-        let other = fs::OpenOptions::new().read(true).write(true).open(dir.join("LOCK")).unwrap();
-        // Our check takes the lock through another handle, as another process would.
-        assert!(!crate::apply::os_lock::try_lock(&other).unwrap(), "held");
+        let held = DbLock::try_acquire(dir).unwrap().expect("free");
         let before = all();
         let backup = fx.target.state.join("backup");
         copy_db_dir(dir, &backup).unwrap();
@@ -1960,8 +1930,8 @@ mod tests {
     }
 
     /// On Linux and macOS, Chromium locks `LOCK` with `fcntl`, which `flock` does not see. Played
-    /// by another process holding such a lock: the database is not opened, and not one of its
-    /// files changes.
+    /// by another process holding such a lock: the lock is refused, the database is not opened, and
+    /// not one of its files changes.
     #[cfg(unix)]
     #[test]
     fn a_record_lock_held_elsewhere_is_seen() {
@@ -1977,7 +1947,7 @@ mod tests {
                 .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
                 .collect()
         };
-        assert!(hold_db_lock(dir).unwrap().is_some(), "free so far");
+        assert!(DbLock::try_acquire(dir).unwrap().is_some(), "free so far");
         let mut claude = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "groups::tests::hold_a_record_lock", "--ignored", "--nocapture", "--test-threads=1"])
             .env("COMPANION_TEST_HOLD_RECORD_LOCK", dir.join("LOCK"))
@@ -1992,7 +1962,7 @@ mod tests {
             assert!(out.read_line(&mut line).unwrap() > 0, "the lock holder stopped");
         }
         let before = all();
-        assert!(hold_db_lock(dir).unwrap().is_none(), "held elsewhere");
+        assert!(DbLock::try_acquire(dir).unwrap().is_none(), "held elsewhere");
         let backup = fx.target.state.join("backup");
         copy_db_dir(dir, &backup).unwrap();
         let ops = vec![(key_of("k"), encode_string("1"))];
@@ -2002,7 +1972,7 @@ mod tests {
         assert_eq!(all(), before, "not one file of the database changed");
         drop(claude.stdin.take());
         assert!(claude.wait().unwrap().success());
-        assert!(hold_db_lock(dir).unwrap().is_some(), "free again");
+        assert!(DbLock::try_acquire(dir).unwrap().is_some(), "free again");
     }
 
     /// A run opens Local Storage without an info log, so Desktop's `LOG` stays as it was.

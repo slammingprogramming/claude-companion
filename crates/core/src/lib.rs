@@ -51,6 +51,7 @@ pub mod usage;
 pub mod watch;
 
 mod ctx;
+mod dblock;
 
 pub use config::{Config, State};
 pub use ctx::{Ctx, FakeDesktop, LogSink, Logger};

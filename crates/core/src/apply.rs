@@ -55,7 +55,7 @@ impl Drop for Lock {
     }
 }
 
-pub(crate) mod os_lock {
+mod os_lock {
     use std::fs::File;
     use std::io;
 
@@ -77,21 +77,6 @@ pub(crate) mod os_lock {
     pub fn unlock(f: &File) {
         use std::os::unix::io::AsRawFd;
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
-    }
-
-    /// Whether another process holds a POSIX record lock (`fcntl`) on any part of `f`. Chromium's
-    /// LevelDB locks its `LOCK` file that way on Linux and macOS, and `flock` above does not see
-    /// such a lock there. Only asks: takes no lock, so it cannot hold one either.
-    #[cfg(unix)]
-    pub fn record_locked_elsewhere(f: &File) -> io::Result<bool> {
-        use std::os::unix::io::AsRawFd;
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as _;
-        lock.l_whence = libc::SEEK_SET as _;
-        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &mut lock) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(i64::from(lock.l_type) != i64::from(libc::F_UNLCK))
     }
 
     #[cfg(windows)]
