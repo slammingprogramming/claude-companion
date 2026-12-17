@@ -140,9 +140,11 @@ jobs:
       - run: cargo app-build
 
   # The one check branch protection requires. It passes when every job that was needed passed or
-  # was skipped because only documents changed, and fails if one failed, was cancelled, or the
-  # `changes` job itself failed. A matrix job skipped by `if:` would be listed under its unexpanded
-  # name, so a required check could never name it; this one has a fixed name and always runs.
+  # was skipped because only documents changed, and fails for anything else: a failure, a
+  # cancellation, a job no runner ever picked up (`abandoned`, which happens when GitHub's macOS
+  # runners are short of capacity), or the `changes` job itself failing. A matrix job skipped by
+  # `if:` would be listed under its unexpanded name, so a required check could never name it; this
+  # one has a fixed name and always runs.
   result:
     name: CI result
     if: always()
@@ -154,6 +156,9 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "Results: $RESULTS"
-          case " $RESULTS " in
-            *" failure "*|*" cancelled "*) echo "::error::a CI job did not pass"; exit 1 ;;
-          esac
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::a CI job ended as $result, not success"; exit 1 ;;
+            esac
+          done
