@@ -69,7 +69,29 @@ Plus:
   say so in the pull request; native-speaker corrections are welcome and need no code.
 - **Keep it small.** One change per pull request is easier to review and to take or leave.
 - **Commits** need a clear message saying what and why. Signed commits are appreciated but not
-  required from contributors.
+  required from contributors. A commit made with an AI agent carries trailers naming it (see
+  below).
+
+## Using an AI agent
+
+AI tools are welcome here, and so is saying plainly when one did the work. The same rules apply to
+the maintainers, whose commits carry the trailers too.
+
+- **Commits.** Every commit that an AI agent made or changed ends with a `Co-Authored-By:` trailer
+  for each model that did the work in *that commit*, for example:
+
+  ```text
+  Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+  ```
+
+  With several agents (a swarm), name the orchestrating model first, then the others. Anything
+  more (the harness, what each agent did, how you checked it) can go in the message as you like. A
+  commit without the trailers is not merged: add them before it is.
+- **Pull requests, issues and other contributions.** Say which model, which harness (the tool it ran
+  in, such as Claude Code), or both, in the text. This is encouraged, not required: text without it
+  is accepted, and a maintainer may ask.
+- **You answer for what you send.** You have read it, you understand it, you ran the checks above,
+  and you have the right to send it (see Licence below). The model is not the contributor.
 
 ## Licence
 
