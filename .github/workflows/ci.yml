@@ -1,51 +1,18 @@
 name: CI
 
-# Only what the build, the tests or the shipped notes read starts a run. Documents, licence texts and
-# GitHub's own community files, and the CodeQL workflow, cannot change a build, so changing only
-# those runs nothing.
-# CHANGELOG.md is on the list too: the app carries only the released sections (build.rs leaves out
-# `## Unreleased`), and a release changes Cargo.toml, which does start CI, so the version check
+# Every push to main and every pull request starts this workflow, so the check that branch
+# protection requires ("CI result") always reports, even for a change to documents alone.
+# The `changes` job decides whether the build, the tests or the shipped notes could be affected.
+# Documents, licence texts, GitHub's own community files and the CodeQL workflow cannot change a
+# build, so a change to only those skips the long jobs, which GitHub counts as passed.
+# CHANGELOG.md is on that list too: the app carries only the released sections (build.rs leaves out
+# `## Unreleased`), and a release changes Cargo.toml, which is not on it, so the version check
 # below still runs when it matters.
+# Everything else, a change to this file included, runs everything.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - CHANGELOG.md
-      - README.md
-      - NOTICE.md
-      - THIRD_PARTY.md
-      - CODE_OF_CONDUCT.md
-      - CONTRIBUTING.md
-      - SECURITY.md
-      - SUPPORT.md
-      - LICENSE
-      - LICENSES/**
-      - docs/**
-      - .github/ISSUE_TEMPLATE/**
-      - .github/pull_request_template.md
-      - .github/CODEOWNERS
-      - .github/FUNDING.yml
-      - .github/dependabot.yml
-      - .github/workflows/codeql.yml
   pull_request:
-    paths-ignore:
-      - CHANGELOG.md
-      - README.md
-      - NOTICE.md
-      - THIRD_PARTY.md
-      - CODE_OF_CONDUCT.md
-      - CONTRIBUTING.md
-      - SECURITY.md
-      - SUPPORT.md
-      - LICENSE
-      - LICENSES/**
-      - docs/**
-      - .github/ISSUE_TEMPLATE/**
-      - .github/pull_request_template.md
-      - .github/CODEOWNERS
-      - .github/FUNDING.yml
-      - .github/dependabot.yml
-      - .github/workflows/codeql.yml
 
 permissions:
   contents: read
@@ -58,8 +25,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Does anything besides documents change?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          # The files this change touches; a rename counts as a delete and an add, so moving a source
+          # file into docs/ still builds.
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only --no-renames "$PR_BASE...$PR_HEAD") || files="?"
+          elif git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only --no-renames "$PUSH_BEFORE" "$PUSH_AFTER") || files="?"
+          else
+            files="?" # a new branch or a rewritten history: assume the worst
+          fi
+          build=false
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              CHANGELOG.md|README.md|NOTICE.md|THIRD_PARTY.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|SECURITY.md|SUPPORT.md|LICENSE) ;;
+              LICENSES/*|docs/*) ;;
+              .github/ISSUE_TEMPLATE/*|.github/pull_request_template.md|.github/CODEOWNERS|.github/FUNDING.yml|.github/dependabot.yml) ;;
+              .github/workflows/codeql.yml) ;;
+              *) build=true ;;
+            esac
+          done <<< "$files"
+          echo "Changed:"; echo "$files" | sed 's/^/  /'
+          echo "Build and test: $build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   core:
     name: Core + CLI (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +98,8 @@ jobs:
 
   msrv:
     name: CLI on Rust 1.89
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -98,6 +111,8 @@ jobs:
 
   app:
     name: App (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -123,3 +138,22 @@ jobs:
       - run: cargo app-clippy -- -D warnings
       - run: cargo app-test
       - run: cargo app-build
+
+  # The one check branch protection requires. It passes when every job that was needed passed or
+  # was skipped because only documents changed, and fails if one failed, was cancelled, or the
+  # `changes` job itself failed. A matrix job skipped by `if:` would be listed under its unexpanded
+  # name, so a required check could never name it; this one has a fixed name and always runs.
+  result:
+    name: CI result
+    if: always()
+    needs: [changes, core, msrv, app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Nothing failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) echo "::error::a CI job did not pass"; exit 1 ;;
+          esac
