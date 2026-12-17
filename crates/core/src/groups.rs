@@ -1016,8 +1016,16 @@ pub fn run_guarded(target: &Target, scopes: &[String], dry_run: bool, closed: &d
     let cleanup = |p: &Path| {
         let _ = fs::remove_dir_all(p);
     };
-    copy_db_dir(&target.leveldb, &backup_tmp)?;
-    copy_db_dir(&target.leveldb, &read_tmp)?;
+    // The backup is checked right away: one that cannot be put back is found out now, not when it
+    // is needed.
+    let copied = copy_db_dir(&target.leveldb, &backup_tmp)
+        .and_then(|_| verify_copy(&target.leveldb, &backup_tmp))
+        .and_then(|_| copy_db_dir(&target.leveldb, &read_tmp));
+    if let Err(e) = copied {
+        cleanup(&backup_tmp);
+        cleanup(&read_tmp);
+        return Err(e.context("cannot make a whole copy of Local Storage to work from; nothing was changed"));
+    }
     let origin = (|| -> Result<Origin> {
         let mut db = open_db(&read_tmp)?;
         let origin = read_origin(&mut db, ORIGIN);
@@ -1059,7 +1067,11 @@ pub fn run_guarded(target: &Target, scopes: &[String], dry_run: bool, closed: &d
             // Otherwise the copy from before the failure stays.
             return Err(match keep_failed_backup(&target.state, &backup_tmp, left) {
                 Ok(kept) => {
-                    e.context(format!("a copy of Local Storage from before this run is kept at {}", kept.display()))
+                    let name = kept.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    e.context(format!(
+                        "a copy of Local Storage from before this run is kept at {}; to put it back, close Claude and run `claude-companion groups --restore {name}`",
+                        kept.display()
+                    ))
                 }
                 Err(k) => e.context(format!(
                     "a copy of Local Storage from before this run is at {} (it could not be renamed: {k})",
@@ -1420,6 +1432,148 @@ fn keep_failed_backup(state: &Path, backup: &Path, left: Left) -> std::io::Resul
     fs::rename(backup, &dest)?;
     rotate(state, prefix, keep);
     Ok(dest)
+}
+
+/// The files of a database folder (not its lock, not what a restore stages or notes) and their sizes.
+fn db_files(dir: &Path) -> Result<BTreeMap<String, u64>> {
+    let mut files = BTreeMap::new();
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name == "LOCK" || is_restore_artifact(&name) {
+            continue;
+        }
+        let meta = e.metadata()?;
+        if meta.is_file() {
+            files.insert(name.to_string_lossy().into_owned(), meta.len());
+        }
+    }
+    Ok(files)
+}
+
+/// Check that a copy of a database folder is whole: the same files at the same sizes as the
+/// original, and a `CURRENT` that names a manifest that is there. A backup is only worth keeping if
+/// it can be put back, so this is asked before anything is written, not when it is needed.
+fn verify_copy(original: &Path, copy: &Path) -> Result<()> {
+    let (a, b) = (db_files(original)?, db_files(copy)?);
+    if a != b {
+        bail!("the copy of Local Storage does not match the original (a file is missing or differs in size)");
+    }
+    let current =
+        fs::read_to_string(copy.join("CURRENT")).context("the copy of Local Storage has no readable CURRENT")?;
+    let manifest = current.trim();
+    if !manifest.starts_with("MANIFEST-") || !b.contains_key(manifest) {
+        bail!("the CURRENT of the copy of Local Storage names a manifest that is not there");
+    }
+    Ok(())
+}
+
+/// Why a copy of Local Storage was kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    /// Made before a run wrote to Local Storage, and kept after it did (the last five).
+    BeforeAWrite,
+    /// Made before a write that failed, and kept because the database could not be put back (the
+    /// last ten). The database may hold part of that write.
+    AfterAFailure,
+    /// Left by a run that was cut short, and kept as it may be the only copy from before its write.
+    Interrupted,
+    /// Made by `restore_backup` of what Local Storage held just before it was replaced.
+    BeforeARestore,
+}
+
+/// A copy of Local Storage kept in our state folder.
+#[derive(Clone, Debug, Serialize)]
+pub struct BackupInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: BackupKind,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+const BEFORE_RESTORE_PREFIX: &str = "leveldb-before-restore-";
+const BEFORE_RESTORE_KEPT: usize = 5;
+
+/// The copies of Local Storage kept from before a change, newest first.
+pub fn list_backups(ctx: &Ctx) -> Vec<BackupInfo> {
+    let state = Target::of(ctx).state;
+    let Ok(rd) = fs::read_dir(&state) else { return Vec::new() };
+    let mut found: Vec<BackupInfo> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") || !e.path().is_dir() {
+                return None;
+            }
+            let kind = if name.starts_with("leveldb-backup-") && name.ends_with("-interrupted") {
+                BackupKind::Interrupted
+            } else if name.starts_with("leveldb-backup-") {
+                BackupKind::BeforeAWrite
+            } else if name.starts_with("leveldb-unrestored-") {
+                BackupKind::AfterAFailure
+            } else if name.starts_with(BEFORE_RESTORE_PREFIX) {
+                BackupKind::BeforeARestore
+            } else {
+                return None;
+            };
+            let files = db_files(&e.path()).unwrap_or_default();
+            Some(BackupInfo { name, path: e.path(), kind, files: files.len(), bytes: files.values().sum() })
+        })
+        .collect();
+    found.sort_by(|a, b| b.name.cmp(&a.name));
+    found
+}
+
+/// What [`restore_backup`] did besides putting the copy back.
+#[derive(Clone, Debug)]
+pub struct Restored {
+    /// What Local Storage held just before, kept in case the restore was a mistake.
+    pub before: PathBuf,
+    /// The record of the last merge, set aside (a merge works out what was deleted by comparing
+    /// with it, and an older database would make it see deletions that never happened).
+    pub base_set_aside: Option<PathBuf>,
+}
+
+/// Put one of [`list_backups`] back as Claude's Local Storage. Claude must be closed. What is
+/// there now is copied first, and the record of the last merge is set aside, so the next merge only
+/// adds.
+pub fn restore_backup(ctx: &Ctx, name: &str) -> Result<Restored> {
+    let target = Target::of(ctx);
+    let Some(backup) = list_backups(ctx).into_iter().find(|b| b.name == name) else {
+        bail!("there is no kept copy called {name}; `claude-companion groups --backups` lists them");
+    };
+    if let Some(why) = desktop::blocker(ctx) {
+        bail!("Claude must be closed before a copy is put back. {}", why.message());
+    }
+    let _sync_lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
+    let Some(_lock) =
+        DbLock::try_acquire(&target.leveldb).map_err(|e| anyhow!("cannot take the lock of Local Storage ({e})"))?
+    else {
+        bail!("Local Storage is in use (has Claude started?); nothing was changed");
+    };
+    if desktop::blocker(ctx).is_some() {
+        bail!("Claude started; nothing was changed");
+    }
+    finish_interrupted_restore(&target.leveldb).context("cannot finish an earlier restore that was cut short")?;
+    let before = unique_dir(&target.state, &format!("{BEFORE_RESTORE_PREFIX}{}", stamp()));
+    copy_db_dir(&target.leveldb, &before)?;
+    verify_copy(&target.leveldb, &before).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&before);
+    })?;
+    rotate(&target.state, BEFORE_RESTORE_PREFIX, BEFORE_RESTORE_KEPT);
+    restore_db_dir(&backup.path, &target.leveldb).with_context(|| {
+        format!("the copy could not be put back; what Local Storage held is kept at {}", before.display())
+    })?;
+    let base = target.state.join("groups-base.json");
+    let base_set_aside = if base.is_file() {
+        let aside = target.state.join(format!("groups-base-before-restore-{}.json", stamp()));
+        fs::rename(&base, &aside).ok().map(|_| aside)
+    } else {
+        None
+    };
+    ctx.log(format!("groups: put back {name}; what was there is kept at {}", before.display()));
+    Ok(Restored { before, base_set_aside })
 }
 
 fn unique_dir(state: &Path, name: &str) -> PathBuf {
@@ -2025,6 +2179,69 @@ mod tests {
         assert!(!dir.join(RESTORE_NOTE).exists());
         assert_eq!(fx.read().text("stray"), None, "the stray write is gone");
         assert_eq!(ids(&fx.store_scope(B)), ["g1"]);
+    }
+
+    /// A copy that is not whole is found out when it is made: a file that is shorter, or missing.
+    #[test]
+    fn a_copy_that_is_not_whole_is_found_out_when_it_is_made() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let copy = fx.target.state.join("copy");
+        copy_db_dir(dir, &copy).unwrap();
+        verify_copy(dir, &copy).unwrap();
+        let (biggest, len) = db_files(&copy).unwrap().into_iter().max_by_key(|(_, l)| *l).unwrap();
+        assert!(len > 1);
+        fs::OpenOptions::new().write(true).open(copy.join(&biggest)).unwrap().set_len(len - 1).unwrap();
+        let err = verify_copy(dir, &copy).unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+        fs::remove_file(copy.join(&biggest)).unwrap();
+        assert!(verify_copy(dir, &copy).is_err());
+    }
+
+    /// The kept copies are listed (temporary ones and strangers are not), and one is put back with
+    /// what was there kept, the merge record set aside, and nothing touched while Claude runs.
+    #[test]
+    fn a_kept_copy_can_be_listed_and_put_back() {
+        let (fx, ctx) = sync_fixture();
+        let dir = &fx.target.leveldb;
+        let state = ctx.paths.state_dir.join("groups");
+        let name = "leveldb-backup-20260101-000000";
+        copy_db_dir(dir, &state.join(name)).unwrap();
+        fs::create_dir_all(state.join("leveldb-backup-20260102-000000.tmp")).unwrap();
+        fs::create_dir_all(state.join("not-a-backup")).unwrap();
+        let listed = list_backups(&ctx);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!((listed[0].name.as_str(), listed[0].kind), (name, BackupKind::BeforeAWrite));
+        {
+            let mut db = open_db(dir).unwrap();
+            db.put(&key_of("stray"), &encode_string("1")).unwrap();
+            db.close().unwrap();
+        }
+        fs::write(state.join("groups-base.json"), b"{}").unwrap();
+
+        assert!(restore_backup(&ctx, "nope").is_err());
+        assert!(restore_backup(&ctx, "../groups").is_err(), "only a listed name is put back");
+        let running = Ctx::new(
+            ctx.paths.clone(),
+            Config::default(),
+            FakeDesktop { running: Some(true), active: None },
+            LogSink::Silent,
+        );
+        let err = restore_backup(&running, name).unwrap_err();
+        assert!(format!("{err:#}").contains("must be closed"), "{err:#}");
+        assert_eq!(fx.read().text("stray").as_deref(), Some("1"), "nothing was touched");
+
+        let done = restore_backup(&ctx, name).unwrap();
+        assert_eq!(fx.read().text("stray"), None, "put back");
+        assert!(done.before.is_dir());
+        assert!(list_backups(&ctx).iter().any(|b| b.kind == BackupKind::BeforeARestore));
+        assert!(done.base_set_aside.is_some() && !state.join("groups-base.json").exists());
+        let probe = fx.target.state.join("probe");
+        copy_db_dir(&done.before, &probe).unwrap();
+        let mut db = open_db(&probe).unwrap();
+        let kept = db.get(&key_of("stray")).map(|v| decode_string(&v).unwrap());
+        db.close().unwrap();
+        assert_eq!(kept.as_deref(), Some("1"), "what was there is kept");
     }
 
     fn key_of(name: &str) -> Vec<u8> {
