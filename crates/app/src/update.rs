@@ -158,7 +158,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn client(timeout: Duration) -> anyhow::Result<reqwest::blocking::Client> {
-    // ring does the cryptography; installing it a second time changes nothing.
+    // ring does the cryptography; installing it a second time changes nothing. rustls 0.23.48
+    // deprecates this provider because ring has no post-quantum key exchange. That is accepted
+    // here: this client only asks GitHub for release notes and downloads, and checks a download
+    // against its published digest. The alternative, aws-lc-rs, needs CMake (and NASM on Windows)
+    // to build on every platform we ship for.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::blocking::Client::builder()
         .user_agent(format!("Claude-Companion/{VERSION} (+https://github.com/slammingprogramming/claude-companion)"))
