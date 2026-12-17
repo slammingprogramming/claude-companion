@@ -183,8 +183,9 @@ rather than all, accounts with several organizations in `chats copy`, and any `c
 - Writes are atomic, never follow symlinks, and never overwrite a file that appeared or changed
   since planning.
 - Sidebar groups touch Claude's Local Storage, so they wait until Claude is closed, copy the
-  database first, check what they wrote reads back, and put the copy back if it does not (only
-  while Claude is still closed; a database someone else holds is never opened or put back).
+  database first, hold its lock for the whole run, check what they wrote reads back, and put the
+  copy back if it does not (a database someone else holds is never opened or put back).
+  `claude-companion groups --backups` lists the copies kept, `groups --restore NAME` puts one back.
 
 ## Building from source
 

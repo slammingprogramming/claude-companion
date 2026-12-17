@@ -359,25 +359,34 @@ A run, only when Claude is closed:
    them. Start Claude on your usual account after a merge.
 5. Write both keys and the `META` record in one batch, reopen the database and check the values
    read back; if anything is wrong, put the backup back. Keep the last five backups.
-   - Right before the database is opened in place, ask once more whether Claude runs (a
-     `claude.exe` that cannot be inspected counts as running, another user's on a shared host
-     too), and take and release our own lock on its `LOCK` file. On Windows that is the kind of
-     lock Claude takes. On Linux and macOS ours is `flock` (as is the LevelDB crate's), which does
-     not see the `fcntl` lock Claude takes there, so it is also asked whether anyone holds an
-     `fcntl` lock on `LOCK`. If any of this says someone else may have it, stop without opening
-     it: the database was not touched, so nothing is put back and the copy is thrown away (it
-     would only push real backups out of the five). Opening uses no info log, so Claude's `LOG` is
-     never renamed or truncated.
-   - The backup is put back only after this run opened the database itself and tried its write,
-     and only while Claude is still closed and the lock can be taken again. Its files are copied in
-     beside the database first, then renamed into place with `CURRENT` (which names the manifest)
-     last; logs the backup lacks are removed before that rename, and a backup without `CURRENT`
-     is refused.
-   - When the database could not be put back, or an open failed in a way that may have changed
-     it, the copy from before the run is kept as `groups/leveldb-unrestored-<time>` (the last ten;
-     the rotation of ordinary backups never removes them) and the error says where. A run that was
-     cut short leaves its copies behind: the next run (not a dry run) removes the read copy and
-     keeps the backup as `leveldb-backup-<time>-interrupted`.
+   - The backup is made first and verified (the same files at the same sizes, and a `CURRENT` that
+     names a manifest that is there). Then the run takes the database's lock and keeps it until it
+     is done, the restore included: the kind of lock Chromium takes (`LockFileEx` on Windows; on
+     Linux and macOS an `fcntl` write lock, plus a `flock` against another run of this program). A
+     Claude that is running holds it, so the run stops without opening the database: it was not
+     touched, so nothing is put back and the copy is thrown away (it would only push real backups
+     out of the five). Claude is asked about once more after the lock is taken (a `claude.exe`
+     that cannot be inspected counts as running, with its own message: your session, another
+     user's, or unknown).
+   - An `fcntl` lock is lost as soon as the process closes any handle to the file, and the LevelDB
+     crate opens and closes `LOCK` itself, so the database is opened with an environment that is
+     the crate's own except that it leaves locking to the hold (`dblock.rs`). Opening uses no info
+     log, so Claude's `LOG` is never renamed or truncated.
+   - Because the lock is held throughout, a failed open, write or read-back is always undone from
+     the backup. The restore is two steps so that it is finished or not started: the backup's
+     files are copied in beside the database and a note naming them is written; the files are
+     then renamed into place with `CURRENT` (which names the manifest) last, logs the backup lacks
+     are removed before that rename, and the note is deleted. A note left by a crash is finished by
+     the next run before it reads the database. A backup without `CURRENT` is refused, and a note
+     is only believed if it names plain file names in the database folder.
+   - If even that restore fails, the copy from before the run is kept as
+     `groups/leveldb-unrestored-<time>` (the last ten; the rotation of ordinary backups never
+     removes them) and the error names it. A run that was cut short leaves its copies behind: the
+     next run (not a dry run) removes the read copy and keeps the backup as
+     `leveldb-backup-<time>-interrupted`. `groups --backups` lists every kept copy and
+     `groups --restore NAME` puts one back (Claude closed): it keeps what is there, takes the same
+     locks, and sets the record of the last merge aside, as an older database would make the next
+     merge see deletions that never happened.
 6. Splice the merged value into the config file's mirror key as raw text (a walk from the document
    root, so a look-alike key elsewhere is never touched; every other byte, including a byte order
    mark, stays), after copying the file.

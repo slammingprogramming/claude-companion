@@ -31,26 +31,33 @@ Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0
 
 ### Fixed
 
+Thanks to mosleyit, who found these problems and sent the first fixes (#15).
+
 - **Sidebar group sync never touches a database Claude holds.** If Claude started between the
   check and the moment Local Storage was opened, the open failed on Claude's lock and the run "put
-  the backup back" anyway, deleting the files of the live database under a running Claude. Now
-  Claude is asked about again right before the open (a `claude.exe` that cannot be inspected
-  counts as running), the database's `LOCK` is checked first, and the backup is put back only
-  after this run opened the database and tried its write, while Claude is still closed, by copying
-  the files in beside it and renaming them into place (`CURRENT` last). On Windows that check takes
-  the same kind of lock Claude takes; on Linux and macOS, where Claude locks `LOCK` with `fcntl`
-  and our lock (like the LevelDB crate's) is `flock`, it also asks whether anyone holds an `fcntl`
-  lock on it.
-- **The copy from before a failed group write is kept.** When the backup could not be put back,
-  the error said it was kept, but the run deleted it. It now stays as
-  `groups/leveldb-unrestored-<time>` (the last ten), and what an interrupted run left behind is
-  cleared or kept on the next run.
+  the backup back" anyway, deleting the files of the live database under a running Claude. Now a
+  run takes the database's lock itself and keeps it until it is done, the restore after a failed
+  write included: the lock Claude takes (`LockFileEx` on Windows, an `fcntl` write lock on Linux and
+  macOS), so a Claude that is running is refused it, and one that starts later finds it held. Claude
+  is asked about once more after the lock is taken. Because the lock is ours throughout, a failed
+  write is always undone from the backup.
+- **A restore is finished or not started, never left half done.** The backup is copied in beside
+  the database and a small note is written; the files are then renamed into place (`CURRENT` last)
+  and the note deleted. A crash or a forced quit in between is finished by the next run, before it
+  reads anything.
+- **Group sync says why it waits.** A `claude.exe` that cannot be inspected (on Windows, one of
+  another user or an elevated one) holds group sync off, as it may be Claude. It is no longer
+  reported as "Claude is running": the message says whether it is in your own session (probably
+  started as administrator), in another user's session, or could not be placed.
+- **Backups are checked when they are made, and can be put back with a command.** `groups
+  --backups` lists the copies of Local Storage kept from before a change, and `groups --restore
+  NAME` puts one back (Claude closed), keeping what was there. The copy from before a failed group
+  write is kept (it was deleted before) and the error names the command.
 - Group sync opens Local Storage without an info log, so Claude's own `LOG` is no longer renamed
   to `LOG.old` and restarted by every run that writes.
-- Group sync defers when Claude may be running (on Windows, a `claude.exe` it may not inspect
-  counts, so on a shared or remote desktop host another user's Claude holds group sync off too),
-  checks again once it has waited for its lock, and does not keep the copy of a run turned away
-  before it opened anything, so deferrals cannot push real backups out of the five.
+- Group sync defers when Claude may be running, checks again once it has waited for its lock, and
+  does not keep the copy of a run turned away before it opened anything, so deferrals cannot push
+  real backups out of the five.
 - On Windows, a Claude from the `AnthropicPBC.Claude` Store package is recognised as Claude
   Desktop when checking whether it runs.
 
