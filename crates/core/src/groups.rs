@@ -1408,15 +1408,17 @@ pub fn fingerprint(ctx: &Ctx) -> u64 {
 /// running, so a pass is not started only to be turned away at the end.
 pub fn sync(ctx: &Ctx, dry_run: bool) -> Result<Report> {
     let target = Target::of(ctx);
-    let deferred = || Report::new(Status::Deferred, "Claude is running; groups are merged when it is closed");
-    if desktop::may_be_running(ctx) {
-        return Ok(deferred());
+    // Say why it waits: Claude itself, or a `claude.exe` that cannot be inspected (of another user,
+    // or elevated), which is not told as "Claude is running" because it may not be.
+    let deferred = |why: desktop::Blocker| Report::new(Status::Deferred, why.message());
+    if let Some(why) = desktop::blocker(ctx) {
+        return Ok(deferred(why));
     }
     let scopes = scopes_of(ctx);
     let _lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
     // Waiting for the lock can take a while; Claude may have started meanwhile.
-    if desktop::may_be_running(ctx) {
-        return Ok(deferred());
+    if let Some(why) = desktop::blocker(ctx) {
+        return Ok(deferred(why));
     }
     let mut cleared = Vec::new();
     clear_interrupted(&target.state, dry_run, &mut cleared);
