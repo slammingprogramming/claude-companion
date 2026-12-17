@@ -700,11 +700,11 @@ fn open_db(dir: &Path) -> Result<DB> {
     DB::open(dir, options(false)).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
 }
 
-/// Copy a database directory without its lock file and without what a cut-short restore staged.
+/// Copy a database directory without its lock file and without what a restore stages or notes.
 fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
     for e in fs::read_dir(src)?.flatten() {
-        if e.file_name() == "LOCK" || is_staged(&e.file_name()) || !e.path().is_file() {
+        if e.file_name() == "LOCK" || is_restore_artifact(&e.file_name()) || !e.path().is_file() {
             continue;
         }
         fs::copy(e.path(), dest.join(e.file_name()))?;
@@ -716,20 +716,70 @@ fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
 /// rename stays on one volume. LevelDB ignores names it does not know.
 const RESTORE_PREFIX: &str = "claude-companion-restore-";
 
+/// The note a restore leaves in the database folder from the moment its files are staged until its
+/// last rename, so that a restore cut short (a crash, a forced quit, a file an antivirus program
+/// held) is finished by the next run, not left half done.
+const RESTORE_NOTE: &str = "claude-companion-restore.note";
+
 fn is_staged(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with(RESTORE_PREFIX)
 }
 
+fn is_restore_artifact(name: &std::ffi::OsStr) -> bool {
+    is_staged(name) || name.to_string_lossy() == RESTORE_NOTE
+}
+
+fn staged_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut s = std::ffi::OsString::from(RESTORE_PREFIX);
+    s.push(name);
+    dir.join(s)
+}
+
+/// What a restore is about to do, as written to the note: the backup's files, `CURRENT` last.
+#[derive(Serialize, Deserialize)]
+struct RestoreNote {
+    version: u32,
+    files: Vec<String>,
+}
+
+/// Copy a file and make sure it reached the disk, so a note that names it is never ahead of it.
+fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::copy(from, to)?;
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// A name from a note must be one plain file name: a note is read back from disk, and must not be
+/// able to point a rename or a delete outside the database folder.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "LOCK"
+        && !is_restore_artifact(std::ffi::OsStr::new(name))
+        && Path::new(name).file_name().is_some_and(|f| f == name)
+}
+
 /// Put a backup copy back over a database directory. The caller holds the database's lock.
 ///
-/// A backup without `CURRENT` is no database, and is refused. What an earlier, cut-short restore
-/// staged goes first. Every file is copied in beside the database, so a failed copy changes
-/// nothing; then the copies are renamed into place, logs the backup lacks are deleted (they would
-/// replay the write being undone), `CURRENT` (which names the manifest to use) is renamed last,
-/// and the rest of what the backup lacks goes.
+/// In two steps, so that it is all done or finished by the next run, never half left.
+/// [`stage_restore`] copies every file in beside the database (a failed copy changes nothing) and
+/// writes the note. [`apply_restore`] then does what the note says, which can be done again from
+/// any point: the staged copies are renamed into place, logs the backup lacks are deleted (they
+/// would replay the write being undone), `CURRENT` (which names the manifest to use) is renamed
+/// last, and what the backup lacks goes. The note is deleted at the very end.
 fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
+    let names = stage_restore(backup, dir)?;
+    apply_restore(dir, &names)
+}
+
+/// The first step of [`restore_db_dir`]. A backup without `CURRENT` is no database, and is refused.
+/// What an earlier restore left, its note first, goes before anything is staged, so a crash while
+/// staging never leaves a note that names half-staged files.
+fn stage_restore(backup: &Path, dir: &Path) -> Result<Vec<std::ffi::OsString>> {
     if !backup.join("CURRENT").is_file() {
         bail!("the backup at {} has no CURRENT file; it is not put back", backup.display());
+    }
+    let note = dir.join(RESTORE_NOTE);
+    if note.exists() {
+        fs::remove_file(&note)?;
     }
     for e in fs::read_dir(dir)?.flatten() {
         if is_staged(&e.file_name()) && e.path().is_file() {
@@ -738,25 +788,46 @@ fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
     }
     let mut names: Vec<std::ffi::OsString> = fs::read_dir(backup)?
         .flatten()
-        .filter(|e| e.file_name() != "LOCK" && !is_staged(&e.file_name()) && e.path().is_file())
+        .filter(|e| e.file_name() != "LOCK" && !is_restore_artifact(&e.file_name()) && e.path().is_file())
         .map(|e| e.file_name())
         .collect();
     names.sort_by_key(|n| n == "CURRENT");
-    let staged = |n: &std::ffi::OsStr| {
-        let mut s = std::ffi::OsString::from(RESTORE_PREFIX);
-        s.push(n);
-        dir.join(s)
-    };
-    let copied = names.iter().try_for_each(|n| fs::copy(backup.join(n), staged(n)).map(|_| ()));
+    let mut files = Vec::new();
+    for n in &names {
+        match n.to_str() {
+            Some(s) if is_plain_name(s) => files.push(s.to_string()),
+            _ => bail!("the backup holds a file with a name that is not put back: {}", n.to_string_lossy()),
+        }
+    }
+    let copied = names.iter().try_for_each(|n| copy_synced(&backup.join(n), &staged_path(dir, n)));
     if let Err(e) = copied {
         for n in &names {
-            let _ = fs::remove_file(staged(n));
+            let _ = fs::remove_file(staged_path(dir, n));
         }
         return Err(anyhow!("cannot copy the backup in: {e}"));
     }
-    let (current, rest) = names.split_last().expect("CURRENT is there");
+    let bytes = serde_json::to_vec(&RestoreNote { version: 1, files })?;
+    if let Err(e) = fsx::atomic_write(&note, &bytes, None, false) {
+        for n in &names {
+            let _ = fs::remove_file(staged_path(dir, n));
+        }
+        return Err(anyhow!("cannot write the restore note: {e}"));
+    }
+    Ok(names)
+}
+
+/// The second step of [`restore_db_dir`], safe to run again after any interruption: a file already
+/// renamed is no longer staged and is skipped.
+fn apply_restore(dir: &Path, names: &[std::ffi::OsString]) -> Result<()> {
+    let Some((current, rest)) = names.split_last() else { bail!("the restore note lists no files") };
+    if current != "CURRENT" {
+        bail!("the restore note does not end with CURRENT");
+    }
     for n in rest {
-        fs::rename(staged(n), dir.join(n))?;
+        let staged = staged_path(dir, n);
+        if staged.is_file() {
+            fs::rename(&staged, dir.join(n))?;
+        }
     }
     for e in fs::read_dir(dir)?.flatten() {
         let name = e.file_name();
@@ -764,14 +835,32 @@ fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
             fs::remove_file(e.path())?;
         }
     }
-    fs::rename(staged(current), dir.join(current))?;
+    let staged = staged_path(dir, current);
+    if staged.is_file() {
+        fs::rename(&staged, dir.join(current))?;
+    }
     for e in fs::read_dir(dir)?.flatten() {
         let name = e.file_name();
-        if name != "LOCK" && !names.contains(&name) && e.path().is_file() {
+        if name != "LOCK" && !names.contains(&name) && !is_restore_artifact(&name) && e.path().is_file() {
             fs::remove_file(e.path())?;
         }
     }
+    fs::remove_file(dir.join(RESTORE_NOTE))?;
     Ok(())
+}
+
+/// Finish a restore that was cut short, if one left a note. The caller holds the database's lock
+/// and Claude is closed. `Ok(false)` when there was nothing to finish.
+fn finish_interrupted_restore(dir: &Path) -> Result<bool> {
+    let Ok(bytes) = fs::read(dir.join(RESTORE_NOTE)) else { return Ok(false) };
+    let note: RestoreNote =
+        serde_json::from_slice(&bytes).context("the note of an interrupted restore cannot be read")?;
+    if note.version != 1 || note.files.iter().any(|f| !is_plain_name(f)) {
+        bail!("the note of an interrupted restore is not one this program wrote");
+    }
+    let names: Vec<std::ffi::OsString> = note.files.iter().map(std::ffi::OsString::from).collect();
+    apply_restore(dir, &names)?;
+    Ok(true)
 }
 
 fn json_of(origin: &Origin, name: &str) -> Option<Value> {
@@ -1372,6 +1461,30 @@ fn clear_interrupted(state: &Path, dry_run: bool, warnings: &mut Vec<String>) {
     rotate(state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
 }
 
+/// Finish a restore of Local Storage that a crash or a forced quit cut short (it left a note, see
+/// [`RESTORE_NOTE`]), under the database's lock and only while Claude is closed. An error when it
+/// cannot be finished, so that the caller does not read or write a half-restored database. A dry
+/// run only says it is there.
+fn finish_interrupted(dir: &Path, dry_run: bool, closed: &dyn Fn() -> bool, warnings: &mut Vec<String>) -> Result<()> {
+    if !dir.join(RESTORE_NOTE).exists() {
+        return Ok(());
+    }
+    if dry_run {
+        warnings.push("a restore of Local Storage that was cut short will be finished by the next real run".into());
+        return Ok(());
+    }
+    let Some(_lock) = DbLock::try_acquire(dir).ok().flatten() else {
+        bail!("a restore of Local Storage that was cut short is waiting to be finished, but its lock is held");
+    };
+    if !closed() {
+        bail!("a restore of Local Storage that was cut short is waiting to be finished, but Claude started");
+    }
+    if finish_interrupted_restore(dir).context("cannot finish a restore of Local Storage that was cut short")? {
+        warnings.push("finished a restore of Local Storage that an earlier run left half done".into());
+    }
+    Ok(())
+}
+
 /// Every list that takes part in sync, as `account/org` scope keys.
 pub fn scopes_of(ctx: &Ctx) -> Vec<String> {
     let cfg = ctx.config();
@@ -1422,6 +1535,9 @@ pub fn sync(ctx: &Ctx, dry_run: bool) -> Result<Report> {
     }
     let mut cleared = Vec::new();
     clear_interrupted(&target.state, dry_run, &mut cleared);
+    // A restore cut short by a crash is finished before anything reads the database, and nothing
+    // goes on while it cannot be.
+    finish_interrupted(&target.leveldb, dry_run, &|| desktop::blocker(ctx).is_none(), &mut cleared)?;
     // Asked again right before Local Storage is opened in place.
     let mut report = run_guarded(&target, &scopes, dry_run, &|| !desktop::may_be_running(ctx))?;
     report.warnings.splice(0..0, cleared);
@@ -1839,6 +1955,76 @@ mod tests {
         restore_db_dir(&backup, dir).unwrap();
         assert!(!stale.exists());
         assert_eq!(ids(&fx.store_scope("a/o")), ["g1"]);
+    }
+
+    /// A restore cut short after some renames is finished from its note: the database ends up as
+    /// the backup was, nothing stays staged, and the note is gone.
+    #[test]
+    fn a_restore_cut_short_is_finished_from_its_note() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let before = fx.store_scope("a/o");
+        fx.write(&[("a/o", entry(&[("zzz", "other")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        assert_ne!(fx.store_scope("a/o"), before);
+        let names = stage_restore(&backup, dir).unwrap();
+        assert!(dir.join(RESTORE_NOTE).is_file());
+        // Cut short: only the first staged file reached its place.
+        fs::rename(staged_path(dir, &names[0]), dir.join(&names[0])).unwrap();
+        assert!(finish_interrupted_restore(dir).unwrap());
+        assert_eq!(fx.store_scope("a/o"), before);
+        let backup_files: BTreeMap<String, Vec<u8>> = fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        assert_eq!(fx.files(), backup_files, "exactly the backup's files: no note, nothing staged");
+        assert!(!finish_interrupted_restore(dir).unwrap(), "nothing left to finish");
+    }
+
+    /// A note is read back from disk: one that names a path outside the folder, or the lock, is
+    /// refused before anything is renamed or deleted.
+    #[test]
+    fn a_note_that_points_outside_the_folder_is_refused() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::create_dir_all(&fx.target.state).unwrap();
+        let precious = fx.target.state.join("precious");
+        fs::write(&precious, b"keep").unwrap();
+        for bad in ["../precious", "..", "sub/dir", "LOCK", ""] {
+            let note = RestoreNote { version: 1, files: vec![bad.into(), "CURRENT".into()] };
+            fs::write(dir.join(RESTORE_NOTE), serde_json::to_vec(&note).unwrap()).unwrap();
+            let err = finish_interrupted_restore(dir).unwrap_err();
+            assert!(format!("{err:#}").contains("not one this program wrote"), "{bad:?}: {err:#}");
+        }
+        assert_eq!(fs::read(&precious).unwrap(), b"keep");
+        fs::write(dir.join(RESTORE_NOTE), b"not json").unwrap();
+        assert!(finish_interrupted_restore(dir).is_err());
+    }
+
+    /// Group sync finishes a cut-short restore before it reads the database, then goes on.
+    #[test]
+    fn sync_finishes_a_cut_short_restore_before_it_reads_anything() {
+        let (fx, ctx) = sync_fixture();
+        let dir = &fx.target.leveldb;
+        let state = ctx.paths.state_dir.join("groups");
+        let backup = state.join("old-backup");
+        copy_db_dir(dir, &backup).unwrap();
+        {
+            // What the undone write had put in.
+            let mut db = open_db(dir).unwrap();
+            db.put(&key_of("stray"), &encode_string("1")).unwrap();
+            db.close().unwrap();
+        }
+        let names = stage_restore(&backup, dir).unwrap();
+        fs::rename(staged_path(dir, &names[0]), dir.join(&names[0])).unwrap();
+        let report = sync(&ctx, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert!(report.warnings.iter().any(|w| w.contains("half done")), "{:?}", report.warnings);
+        assert!(!dir.join(RESTORE_NOTE).exists());
+        assert_eq!(fx.read().text("stray"), None, "the stray write is gone");
+        assert_eq!(ids(&fx.store_scope(B)), ["g1"]);
     }
 
     fn key_of(name: &str) -> Vec<u8> {
