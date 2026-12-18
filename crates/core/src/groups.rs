@@ -1544,7 +1544,7 @@ pub fn restore_backup(ctx: &Ctx, name: &str) -> Result<Restored> {
         bail!("there is no kept copy called {name}; `claude-companion groups --backups` lists them");
     };
     if let Some(why) = desktop::blocker(ctx) {
-        bail!("Claude must be closed before a copy is put back. {}", why.message());
+        bail!("Claude must be closed before a copy is put back ({}); nothing was changed", why.what());
     }
     let _sync_lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
     let Some(_lock) =

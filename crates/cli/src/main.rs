@@ -777,6 +777,9 @@ fn groups_restore(ctx: &Ctx, name: &str) -> Result<()> {
             base.display()
         );
     }
+    println!(
+        "Only Local Storage was put back. Claude's config file keeps what the last merge wrote to it (a copy from before is in the groups folder as config-backup-*.json); the next `groups` run mirrors it again."
+    );
     println!("Start Claude to check your groups. `groups --backups` lists every copy.");
     Ok(())
 }

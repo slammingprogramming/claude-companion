@@ -9,8 +9,12 @@
 //! itself, not look for one once and open the database afterwards.
 //!
 //! - Windows: `LockFileEx`, which excludes Chromium's `LockFile`.
-//! - Linux and macOS: an `fcntl` write lock (the kind Chromium takes) and a `flock` (the kind the
-//!   LevelDB crate takes), so another run of this program is kept out as well.
+//! - Linux: an `fcntl` write lock (the kind Chromium takes) and a `flock` (the kind the LevelDB
+//!   crate takes), so another run of this program is kept out as well.
+//! - macOS and the BSDs: a `flock` alone. There the two kinds are one lock in one list per file, so
+//!   it keeps Chromium's `fcntl` lock out already, and an `fcntl` lock taken after it would be
+//!   refused as held by someone else (the `flock`). (Found by mosleyit in review of PR 20, from the
+//!   macOS failures of PR 15.)
 //!
 //! The `fcntl` lock is the kind a process loses as soon as it closes *any* handle to the file. The
 //! LevelDB crate opens the lock file itself and closes it again when a database is closed, which
@@ -72,8 +76,22 @@ mod os {
             let e = io::Error::last_os_error();
             return if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(false) } else { Err(e) };
         }
-        // The lock Chromium takes: a write lock on the whole file. Taking it (not asking about it)
-        // is what keeps Claude out from now on. Dropping the file releases both locks.
+        record_lock(fd)
+    }
+
+    /// On macOS and the BSDs `flock` and `fcntl` locks are one kind of lock in one list per file,
+    /// so the `flock` above already keeps Chromium's `fcntl` lock out (and is kept out by it). A
+    /// second, `fcntl` lock taken on top of it would be refused as someone else's: our own `flock`.
+    /// It is not dropped when another handle to the file is closed, either.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly"))]
+    fn record_lock(_fd: i32) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    /// Linux keeps the two kinds apart, so the lock Chromium takes is taken as well: a write lock on
+    /// the whole file. Taking it (not asking about it) is what keeps Claude out from now on.
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "dragonfly")))]
+    fn record_lock(fd: i32) -> io::Result<bool> {
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
         lock.l_type = libc::F_WRLCK as _;
         lock.l_whence = libc::SEEK_SET as _;

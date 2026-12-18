@@ -133,6 +133,21 @@ pub enum Blocker {
 }
 
 impl Blocker {
+    /// What is in the way, without saying what happens next (for a restore, which does not wait).
+    pub fn what(self) -> &'static str {
+        match self {
+            Blocker::Claude => "Claude is running",
+            Blocker::Uninspectable(Whose::YourSession) => {
+                "a claude.exe in your own Windows session cannot be inspected (it was probably started as administrator)"
+            }
+            Blocker::Uninspectable(Whose::AnotherSession) => "a claude.exe in another user's Windows session cannot be inspected",
+            Blocker::Uninspectable(Whose::Unsure) => {
+                "a claude.exe cannot be inspected (it may belong to another user or run as administrator)"
+            }
+            Blocker::Unknown => "the running programs could not be listed, so it cannot be told whether Claude is running",
+        }
+    }
+
     /// What to tell a person, for a run that waits for Claude to be closed.
     pub fn message(self) -> &'static str {
         match self {
