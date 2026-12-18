@@ -13,6 +13,7 @@
 - [ ] I added a line to `CHANGELOG.md` under `## Unreleased`
 - [ ] I did not test on my real Claude setup, and nothing personal is in the code, tests or logs
 - [ ] Nothing reads inside a sign-in (see CONTRIBUTING.md)
+- [ ] I understand that my change may also be offered under MIT upstream (see *Licence* in CONTRIBUTING.md), or I say here that it should not be
 
 ## AI assistance
 
