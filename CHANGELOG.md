@@ -7,7 +7,7 @@ Versions up to 0.1.13 are the history of [cc-same](https://github.com/songkeys/c
 Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0.1.12 and merged
 0.1.13 afterwards.
 
-## Unreleased
+## 0.3.0 - 2026-12-18
 
 ### Added
 
@@ -68,10 +68,9 @@ Thanks to mosleyit, who found these problems and sent the first fixes (#15).
   Arcaneology's cc-same pull request 9).
 - The app carries only released changelog sections: `build.rs` leaves out `## Unreleased`, so notes
   there reach no build until they have a version number. A release warns if one is left behind.
-- CI and the CodeQL scan no longer run for changes that only touch documents, licence texts or
-  GitHub's community files. CodeQL is now a workflow (`.github/workflows/codeql.yml`: actions, Python
-  and Rust, default queries, weekly) instead of GitHub's default setup, which cannot skip by path.
-  Editing `CHANGELOG.md` alone starts neither.
+- CI reports on every change and skips its long jobs when only documents, licence texts or GitHub's community files change; a final `CI result` check is the one `main` requires. CodeQL is a workflow (`.github/workflows/codeql.yml`: actions, Python and Rust, default queries, weekly) that skips the same changes.
+  Editing `CHANGELOG.md` alone starts neither the build nor the scan.
+- Contributing: a contribution made with an AI agent names it in its commit trailers (`Co-Authored-By:`), and sending a contribution also lets the maintainers offer it under MIT upstream, with credit (see `CONTRIBUTING.md`).
 
 ## 0.2.3 - 2026-11-22
 
