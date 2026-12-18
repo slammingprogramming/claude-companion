@@ -14,7 +14,8 @@
 //!   run then is *deferred*, never reported as done.
 //! - Backup first: the database is copied before it is opened for a write, the config file before
 //!   it is spliced. Nothing is opened in place until the merge says something has to change, and a
-//!   write that does not read back correctly is rolled back from the backup.
+//!   write that does not read back correctly is rolled back from the backup, but only while this
+//!   run holds the database's lock: a database it could not open is never touched.
 //! - Three-way merge against the last result (the base): a group the base never held is an
 //!   addition; a group is a deletion only when a scope lacks it *after* that scope was last seen
 //!   in step with its account's server row. A deleted id is remembered and never comes back.
@@ -28,6 +29,7 @@
 //!   would resurrect whatever Desktop flushed last); every byte outside the spliced value stays.
 
 use crate::ctx::Ctx;
+use crate::dblock::{DbLock, HeldElsewhere};
 use crate::desktop;
 use crate::fsx;
 use crate::model::Surface;
@@ -52,6 +54,9 @@ const SYNC_PENDING_KEY: &str = "ccd-sync-pending:ccd/dframe-store";
 const SESSION_MARKER_KEY: &str = "rq-cache-confirmed-session-marker";
 const LOGOUT_SUFFIX: &str = "-logout-at";
 const LEVELDB_BACKUPS_KEPT: usize = 5;
+/// Copies of a database a failed write may have changed: kept for a person to look at, but not
+/// without end.
+const LEVELDB_UNRESTORED_KEPT: usize = 10;
 const CONFIG_BACKUPS_KEPT: usize = 5;
 /// Microseconds between 1601-01-01 (the Windows epoch Chromium counts from) and 1970-01-01.
 const WINDOWS_EPOCH_OFFSET_US: u64 = 11_644_473_600_000_000;
@@ -653,8 +658,22 @@ impl Origin {
     }
 }
 
-fn options() -> Options {
-    Options { create_if_missing: false, ..Options::default() }
+/// How every database is opened: never created, and with no info log. The crate would otherwise
+/// rename `LOG` to `LOG.old` and start a new `LOG` before it even takes the lock.
+///
+/// With `held`, the caller holds the database's [`DbLock`] and the crate must leave locking alone
+/// (see `dblock`); without it, the crate takes its own lock, as for a private copy.
+fn options(held: bool) -> Options {
+    let sink = rusty_leveldb::infolog::Logger(Box::new(std::io::sink()));
+    let mut options = Options {
+        create_if_missing: false,
+        log: Some(std::rc::Rc::new(std::cell::RefCell::new(sink))),
+        ..Options::default()
+    };
+    if held {
+        options.env = std::rc::Rc::new(Box::new(HeldElsewhere::new()));
+    }
+    options
 }
 
 fn read_origin(db: &mut DB, origin: &str) -> Result<Origin> {
@@ -678,14 +697,14 @@ fn read_origin(db: &mut DB, origin: &str) -> Result<Origin> {
 }
 
 fn open_db(dir: &Path) -> Result<DB> {
-    DB::open(dir, options()).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
+    DB::open(dir, options(false)).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))
 }
 
-/// Copy a database directory without its lock file.
+/// Copy a database directory without its lock file and without what a restore stages or notes.
 fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
     for e in fs::read_dir(src)?.flatten() {
-        if e.file_name() == "LOCK" || !e.path().is_file() {
+        if e.file_name() == "LOCK" || is_restore_artifact(&e.file_name()) || !e.path().is_file() {
             continue;
         }
         fs::copy(e.path(), dest.join(e.file_name()))?;
@@ -693,14 +712,155 @@ fn copy_db_dir(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Put a backup copy back over a database directory.
+/// Where [`restore_db_dir`] stages a file before it swaps it in: inside the database folder, so the
+/// rename stays on one volume. LevelDB ignores names it does not know.
+const RESTORE_PREFIX: &str = "claude-companion-restore-";
+
+/// The note a restore leaves in the database folder from the moment its files are staged until its
+/// last rename, so that a restore cut short (a crash, a forced quit, a file an antivirus program
+/// held) is finished by the next run, not left half done.
+const RESTORE_NOTE: &str = "claude-companion-restore.note";
+
+fn is_staged(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(RESTORE_PREFIX)
+}
+
+fn is_restore_artifact(name: &std::ffi::OsStr) -> bool {
+    is_staged(name) || name.to_string_lossy() == RESTORE_NOTE
+}
+
+fn staged_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut s = std::ffi::OsString::from(RESTORE_PREFIX);
+    s.push(name);
+    dir.join(s)
+}
+
+/// What a restore is about to do, as written to the note: the backup's files, `CURRENT` last.
+#[derive(Serialize, Deserialize)]
+struct RestoreNote {
+    version: u32,
+    files: Vec<String>,
+}
+
+/// Copy a file and make sure it reached the disk, so a note that names it is never ahead of it.
+fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::copy(from, to)?;
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()
+}
+
+/// A name from a note must be one plain file name: a note is read back from disk, and must not be
+/// able to point a rename or a delete outside the database folder.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "LOCK"
+        && !is_restore_artifact(std::ffi::OsStr::new(name))
+        && Path::new(name).file_name().is_some_and(|f| f == name)
+}
+
+/// Put a backup copy back over a database directory. The caller holds the database's lock.
+///
+/// In two steps, so that it is all done or finished by the next run, never half left.
+/// [`stage_restore`] copies every file in beside the database (a failed copy changes nothing) and
+/// writes the note. [`apply_restore`] then does what the note says, which can be done again from
+/// any point: the staged copies are renamed into place, logs the backup lacks are deleted (they
+/// would replay the write being undone), `CURRENT` (which names the manifest to use) is renamed
+/// last, and what the backup lacks goes. The note is deleted at the very end.
 fn restore_db_dir(backup: &Path, dir: &Path) -> Result<()> {
+    let names = stage_restore(backup, dir)?;
+    apply_restore(dir, &names)
+}
+
+/// The first step of [`restore_db_dir`]. A backup without `CURRENT` is no database, and is refused.
+/// What an earlier restore left, its note first, goes before anything is staged, so a crash while
+/// staging never leaves a note that names half-staged files.
+fn stage_restore(backup: &Path, dir: &Path) -> Result<Vec<std::ffi::OsString>> {
+    if !backup.join("CURRENT").is_file() {
+        bail!("the backup at {} has no CURRENT file; it is not put back", backup.display());
+    }
+    let note = dir.join(RESTORE_NOTE);
+    if note.exists() {
+        fs::remove_file(&note)?;
+    }
     for e in fs::read_dir(dir)?.flatten() {
-        if e.file_name() != "LOCK" && e.path().is_file() {
+        if is_staged(&e.file_name()) && e.path().is_file() {
             fs::remove_file(e.path())?;
         }
     }
-    copy_db_dir(backup, dir)
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(backup)?
+        .flatten()
+        .filter(|e| e.file_name() != "LOCK" && !is_restore_artifact(&e.file_name()) && e.path().is_file())
+        .map(|e| e.file_name())
+        .collect();
+    names.sort_by_key(|n| n == "CURRENT");
+    let mut files = Vec::new();
+    for n in &names {
+        match n.to_str() {
+            Some(s) if is_plain_name(s) => files.push(s.to_string()),
+            _ => bail!("the backup holds a file with a name that is not put back: {}", n.to_string_lossy()),
+        }
+    }
+    let copied = names.iter().try_for_each(|n| copy_synced(&backup.join(n), &staged_path(dir, n)));
+    if let Err(e) = copied {
+        for n in &names {
+            let _ = fs::remove_file(staged_path(dir, n));
+        }
+        return Err(anyhow!("cannot copy the backup in: {e}"));
+    }
+    let bytes = serde_json::to_vec(&RestoreNote { version: 1, files })?;
+    if let Err(e) = fsx::atomic_write(&note, &bytes, None, false) {
+        for n in &names {
+            let _ = fs::remove_file(staged_path(dir, n));
+        }
+        return Err(anyhow!("cannot write the restore note: {e}"));
+    }
+    Ok(names)
+}
+
+/// The second step of [`restore_db_dir`], safe to run again after any interruption: a file already
+/// renamed is no longer staged and is skipped.
+fn apply_restore(dir: &Path, names: &[std::ffi::OsString]) -> Result<()> {
+    let Some((current, rest)) = names.split_last() else { bail!("the restore note lists no files") };
+    if current != "CURRENT" {
+        bail!("the restore note does not end with CURRENT");
+    }
+    for n in rest {
+        let staged = staged_path(dir, n);
+        if staged.is_file() {
+            fs::rename(&staged, dir.join(n))?;
+        }
+    }
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name.to_string_lossy().ends_with(".log") && !names.contains(&name) && e.path().is_file() {
+            fs::remove_file(e.path())?;
+        }
+    }
+    let staged = staged_path(dir, current);
+    if staged.is_file() {
+        fs::rename(&staged, dir.join(current))?;
+    }
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name != "LOCK" && !names.contains(&name) && !is_restore_artifact(&name) && e.path().is_file() {
+            fs::remove_file(e.path())?;
+        }
+    }
+    fs::remove_file(dir.join(RESTORE_NOTE))?;
+    Ok(())
+}
+
+/// Finish a restore that was cut short, if one left a note. The caller holds the database's lock
+/// and Claude is closed. `Ok(false)` when there was nothing to finish.
+fn finish_interrupted_restore(dir: &Path) -> Result<bool> {
+    let Ok(bytes) = fs::read(dir.join(RESTORE_NOTE)) else { return Ok(false) };
+    let note: RestoreNote =
+        serde_json::from_slice(&bytes).context("the note of an interrupted restore cannot be read")?;
+    if note.version != 1 || note.files.iter().any(|f| !is_plain_name(f)) {
+        bail!("the note of an interrupted restore is not one this program wrote");
+    }
+    let names: Vec<std::ffi::OsString> = note.files.iter().map(std::ffi::OsString::from).collect();
+    apply_restore(dir, &names)?;
+    Ok(true)
 }
 
 fn json_of(origin: &Origin, name: &str) -> Option<Value> {
@@ -814,6 +974,12 @@ fn account(scope: &str) -> &str {
 /// Merge the sidebar groups of `scopes` (`account/org` keys). Claude must be closed; the caller
 /// decides that (see [`sync`]).
 pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> {
+    run_guarded(target, scopes, dry_run, &|| true)
+}
+
+/// [`run`], asking `closed` once more right before Local Storage is opened in place (and before a
+/// backup is put back): whether Claude is surely closed.
+pub fn run_guarded(target: &Target, scopes: &[String], dry_run: bool, closed: &dyn Fn() -> bool) -> Result<Report> {
     if scopes.len() < 2 {
         return Ok(Report::new(Status::Off, "fewer than two accounts take part, so there is nothing to equalize"));
     }
@@ -850,8 +1016,16 @@ pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> 
     let cleanup = |p: &Path| {
         let _ = fs::remove_dir_all(p);
     };
-    copy_db_dir(&target.leveldb, &backup_tmp)?;
-    copy_db_dir(&target.leveldb, &read_tmp)?;
+    // The backup is checked right away: one that cannot be put back is found out now, not when it
+    // is needed.
+    let copied = copy_db_dir(&target.leveldb, &backup_tmp)
+        .and_then(|_| verify_copy(&target.leveldb, &backup_tmp))
+        .and_then(|_| copy_db_dir(&target.leveldb, &read_tmp));
+    if let Err(e) = copied {
+        cleanup(&backup_tmp);
+        cleanup(&read_tmp);
+        return Err(e.context("cannot make a whole copy of Local Storage to work from; nothing was changed"));
+    }
     let origin = (|| -> Result<Origin> {
         let mut db = open_db(&read_tmp)?;
         let origin = read_origin(&mut db, ORIGIN);
@@ -882,31 +1056,31 @@ pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> 
         return Ok(report);
     };
 
-    let mut kept_backup = false;
-    if !dry_run {
-        let written = (|| -> Result<()> {
-            if plan.db_write {
-                write_db(&target.leveldb, &plan.ops, &backup_tmp)?;
-                report.status = Status::Updated;
-                kept_backup = true;
+    if !dry_run && plan.db_write {
+        if let Err((left, e)) = write_db(&target.leveldb, &plan.ops, &backup_tmp, closed) {
+            // Nothing was opened, so nothing changed: the copy is not worth a place among the
+            // backups (a pass that keeps being turned away would push the real ones out).
+            if left == Left::Untouched {
+                cleanup(&backup_tmp);
+                return Err(e);
             }
-            fsx::atomic_write(&base_path, &serde_json::to_vec_pretty(&plan.base_out)?, None, false)?;
-            Ok(())
-        })();
-        if let Err(e) = written {
-            cleanup(&backup_tmp);
-            return Err(e);
+            // Otherwise the copy from before the failure stays.
+            return Err(match keep_failed_backup(&target.state, &backup_tmp, left) {
+                Ok(kept) => {
+                    let name = kept.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    e.context(format!(
+                        "a copy of Local Storage from before this run is kept at {}; to put it back, close Claude and run `claude-companion groups --restore {name}`",
+                        kept.display()
+                    ))
+                }
+                Err(k) => e.context(format!(
+                    "a copy of Local Storage from before this run is at {} (it could not be renamed: {k})",
+                    backup_tmp.display()
+                )),
+            });
         }
-    }
-    if kept_backup {
-        let name = format!("leveldb-backup-{}", stamp());
-        let mut dest = target.state.join(&name);
-        for i in 2.. {
-            if !dest.exists() {
-                break;
-            }
-            dest = target.state.join(format!("{name}-{i}"));
-        }
+        report.status = Status::Updated;
+        let dest = unique_dir(&target.state, &format!("leveldb-backup-{}", stamp()));
         match fs::rename(&backup_tmp, &dest) {
             Ok(()) => {
                 rotate(&target.state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
@@ -916,6 +1090,9 @@ pub fn run(target: &Target, scopes: &[String], dry_run: bool) -> Result<Report> 
         }
     } else {
         cleanup(&backup_tmp);
+    }
+    if !dry_run {
+        fsx::atomic_write(&base_path, &serde_json::to_vec_pretty(&plan.base_out)?, None, false)?;
     }
     // The config mirror follows what Local Storage now holds.
     if let Some(config) = &target.config {
@@ -1163,11 +1340,52 @@ fn analyse(
     Ok(Analysis { report, plan: Some(Plan { ops, db_write, base_out, mirror: Value::Object(mirror) }) })
 }
 
-/// Put `ops` into the database in `dir` and check they read back; on any failure put the backup
-/// back so the app finds the database as it left it.
-fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()> {
+/// How a failed [`write_db`] left the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Not opened, so not changed: someone else holds it, or Claude started.
+    Untouched,
+    /// Written, then put back from the backup.
+    PutBack,
+    /// It may hold some or all of the write: the backup could not, or must not, be put back.
+    Unknown,
+}
+
+/// Put `ops` into the database in `dir` and check they read back. `closed` says whether Claude
+/// is surely closed.
+///
+/// The run takes the database's lock first ([`DbLock`]) and keeps it until it is done, the restore
+/// after a failed write included. A Claude that is running holds that lock, so it is refused; a
+/// Claude that starts later finds it held. `closed` is asked after the lock is taken, so a
+/// Claude that starts between the two is caught as well.
+///
+/// Holding the lock is also what makes a restore safe: nobody else can have the database open, so
+/// whatever this run did to it, whether the open, the write or the read-back failed, can be undone
+/// from the backup.
+fn write_db(
+    dir: &Path,
+    ops: &[(Vec<u8>, Vec<u8>)],
+    backup: &Path,
+    closed: &dyn Fn() -> bool,
+) -> std::result::Result<(), (Left, anyhow::Error)> {
+    let lock = match DbLock::try_acquire(dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return Err((
+                Left::Untouched,
+                anyhow!("Local Storage is in use (has Claude started?); nothing was written"),
+            ))
+        }
+        Err(e) => {
+            return Err((Left::Untouched, anyhow!("cannot take the lock of Local Storage ({e}); nothing was written")))
+        }
+    };
+    if !closed() {
+        return Err((Left::Untouched, anyhow!("Claude started; Local Storage was not opened")));
+    }
     let attempt = || -> Result<()> {
-        let mut db = open_db(dir)?;
+        let mut db =
+            DB::open(dir, options(true)).map_err(|e| anyhow!("cannot open Local Storage at {}: {e}", dir.display()))?;
         let mut batch = WriteBatch::default();
         for (k, v) in ops {
             batch.put(k, v);
@@ -1176,7 +1394,8 @@ fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()>
         db.flush().map_err(|e| anyhow!("cannot flush Local Storage: {e}"))?;
         db.close().map_err(|e| anyhow!("cannot close Local Storage: {e}"))?;
         drop(db);
-        let mut db = open_db(dir)?;
+        let mut db = DB::open(dir, options(true))
+            .map_err(|e| anyhow!("cannot reopen Local Storage at {}: {e}", dir.display()))?;
         for (k, v) in ops {
             if db.get(k).as_deref() != Some(v.as_slice()) {
                 bail!("what was written did not read back");
@@ -1185,16 +1404,239 @@ fn write_db(dir: &Path, ops: &[(Vec<u8>, Vec<u8>)], backup: &Path) -> Result<()>
         let _ = db.close();
         Ok(())
     };
-    match attempt() {
-        Ok(()) => Ok(()),
-        Err(e) => match restore_db_dir(backup, dir) {
-            Ok(()) => Err(e.context("Local Storage was put back as it was")),
-            Err(r) => {
-                Err(e
-                    .context(format!("and the backup could not be restored ({r}); it is kept at {}", backup.display())))
-            }
-        },
+    let Err(e) = attempt() else { return Ok(()) };
+    // Still ours: the lock was never let go.
+    let put_back = || -> Result<()> {
+        if !closed() {
+            bail!("Claude started");
+        }
+        restore_db_dir(backup, dir)
+    };
+    let result = match put_back() {
+        Ok(()) => Err((Left::PutBack, e.context("Local Storage was put back as it was"))),
+        Err(r) => Err((Left::Unknown, e.context(format!("and Local Storage was not put back ({r:#})")))),
+    };
+    drop(lock);
+    result
+}
+
+/// Keep the backup of a run whose write failed, under a name the backup rotation never removes
+/// when the database may hold part of the write (else among the backups that rotate).
+fn keep_failed_backup(state: &Path, backup: &Path, left: Left) -> std::io::Result<PathBuf> {
+    let (prefix, keep) = if left == Left::Unknown {
+        ("leveldb-unrestored-", LEVELDB_UNRESTORED_KEPT)
+    } else {
+        ("leveldb-backup-", LEVELDB_BACKUPS_KEPT)
+    };
+    let dest = unique_dir(state, &format!("{prefix}{}", stamp()));
+    fs::rename(backup, &dest)?;
+    rotate(state, prefix, keep);
+    Ok(dest)
+}
+
+/// The files of a database folder (not its lock, not what a restore stages or notes) and their sizes.
+fn db_files(dir: &Path) -> Result<BTreeMap<String, u64>> {
+    let mut files = BTreeMap::new();
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name();
+        if name == "LOCK" || is_restore_artifact(&name) {
+            continue;
+        }
+        let meta = e.metadata()?;
+        if meta.is_file() {
+            files.insert(name.to_string_lossy().into_owned(), meta.len());
+        }
     }
+    Ok(files)
+}
+
+/// Check that a copy of a database folder is whole: the same files at the same sizes as the
+/// original, and a `CURRENT` that names a manifest that is there. A backup is only worth keeping if
+/// it can be put back, so this is asked before anything is written, not when it is needed.
+fn verify_copy(original: &Path, copy: &Path) -> Result<()> {
+    let (a, b) = (db_files(original)?, db_files(copy)?);
+    if a != b {
+        bail!("the copy of Local Storage does not match the original (a file is missing or differs in size)");
+    }
+    let current =
+        fs::read_to_string(copy.join("CURRENT")).context("the copy of Local Storage has no readable CURRENT")?;
+    let manifest = current.trim();
+    if !manifest.starts_with("MANIFEST-") || !b.contains_key(manifest) {
+        bail!("the CURRENT of the copy of Local Storage names a manifest that is not there");
+    }
+    Ok(())
+}
+
+/// Why a copy of Local Storage was kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    /// Made before a run wrote to Local Storage, and kept after it did (the last five).
+    BeforeAWrite,
+    /// Made before a write that failed, and kept because the database could not be put back (the
+    /// last ten). The database may hold part of that write.
+    AfterAFailure,
+    /// Left by a run that was cut short, and kept as it may be the only copy from before its write.
+    Interrupted,
+    /// Made by `restore_backup` of what Local Storage held just before it was replaced.
+    BeforeARestore,
+}
+
+/// A copy of Local Storage kept in our state folder.
+#[derive(Clone, Debug, Serialize)]
+pub struct BackupInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: BackupKind,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+const BEFORE_RESTORE_PREFIX: &str = "leveldb-before-restore-";
+const BEFORE_RESTORE_KEPT: usize = 5;
+
+/// The copies of Local Storage kept from before a change, newest first.
+pub fn list_backups(ctx: &Ctx) -> Vec<BackupInfo> {
+    let state = Target::of(ctx).state;
+    let Ok(rd) = fs::read_dir(&state) else { return Vec::new() };
+    let mut found: Vec<BackupInfo> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") || !e.path().is_dir() {
+                return None;
+            }
+            let kind = if name.starts_with("leveldb-backup-") && name.ends_with("-interrupted") {
+                BackupKind::Interrupted
+            } else if name.starts_with("leveldb-backup-") {
+                BackupKind::BeforeAWrite
+            } else if name.starts_with("leveldb-unrestored-") {
+                BackupKind::AfterAFailure
+            } else if name.starts_with(BEFORE_RESTORE_PREFIX) {
+                BackupKind::BeforeARestore
+            } else {
+                return None;
+            };
+            let files = db_files(&e.path()).unwrap_or_default();
+            Some(BackupInfo { name, path: e.path(), kind, files: files.len(), bytes: files.values().sum() })
+        })
+        .collect();
+    found.sort_by(|a, b| b.name.cmp(&a.name));
+    found
+}
+
+/// What [`restore_backup`] did besides putting the copy back.
+#[derive(Clone, Debug)]
+pub struct Restored {
+    /// What Local Storage held just before, kept in case the restore was a mistake.
+    pub before: PathBuf,
+    /// The record of the last merge, set aside (a merge works out what was deleted by comparing
+    /// with it, and an older database would make it see deletions that never happened).
+    pub base_set_aside: Option<PathBuf>,
+}
+
+/// Put one of [`list_backups`] back as Claude's Local Storage. Claude must be closed. What is
+/// there now is copied first, and the record of the last merge is set aside, so the next merge only
+/// adds.
+pub fn restore_backup(ctx: &Ctx, name: &str) -> Result<Restored> {
+    let target = Target::of(ctx);
+    let Some(backup) = list_backups(ctx).into_iter().find(|b| b.name == name) else {
+        bail!("there is no kept copy called {name}; `claude-companion groups --backups` lists them");
+    };
+    if let Some(why) = desktop::blocker(ctx) {
+        bail!("Claude must be closed before a copy is put back ({}); nothing was changed", why.what());
+    }
+    let _sync_lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
+    let Some(_lock) =
+        DbLock::try_acquire(&target.leveldb).map_err(|e| anyhow!("cannot take the lock of Local Storage ({e})"))?
+    else {
+        bail!("Local Storage is in use (has Claude started?); nothing was changed");
+    };
+    if desktop::blocker(ctx).is_some() {
+        bail!("Claude started; nothing was changed");
+    }
+    finish_interrupted_restore(&target.leveldb).context("cannot finish an earlier restore that was cut short")?;
+    let before = unique_dir(&target.state, &format!("{BEFORE_RESTORE_PREFIX}{}", stamp()));
+    copy_db_dir(&target.leveldb, &before)?;
+    verify_copy(&target.leveldb, &before).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&before);
+    })?;
+    rotate(&target.state, BEFORE_RESTORE_PREFIX, BEFORE_RESTORE_KEPT);
+    restore_db_dir(&backup.path, &target.leveldb).with_context(|| {
+        format!("the copy could not be put back; what Local Storage held is kept at {}", before.display())
+    })?;
+    let base = target.state.join("groups-base.json");
+    let base_set_aside = if base.is_file() {
+        let aside = target.state.join(format!("groups-base-before-restore-{}.json", stamp()));
+        fs::rename(&base, &aside).ok().map(|_| aside)
+    } else {
+        None
+    };
+    ctx.log(format!("groups: put back {name}; what was there is kept at {}", before.display()));
+    Ok(Restored { before, base_set_aside })
+}
+
+fn unique_dir(state: &Path, name: &str) -> PathBuf {
+    let mut dest = state.join(name);
+    for i in 2.. {
+        if !dest.exists() {
+            break;
+        }
+        dest = state.join(format!("{name}-{i}"));
+    }
+    dest
+}
+
+/// Deal with what a run cut short (a crash, a forced quit) left in `state`: its read copy goes,
+/// its backup joins the rotating backups, as it may be the only copy from before that run's write.
+/// Only for a caller that holds the sync lock, so no run that is still going owns them. A dry run
+/// leaves them as they are.
+fn clear_interrupted(state: &Path, dry_run: bool, warnings: &mut Vec<String>) {
+    if dry_run {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(state) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".tmp") else { continue };
+        if !e.path().is_dir() {
+            continue;
+        }
+        if stem.starts_with("leveldb-read-") {
+            let _ = fs::remove_dir_all(e.path());
+        } else if let Some(rest) = stem.strip_prefix("leveldb-backup-") {
+            let dest = unique_dir(state, &format!("leveldb-backup-{rest}-interrupted"));
+            match fs::rename(e.path(), &dest) {
+                Ok(()) => warnings.push(format!("an interrupted run left a backup; kept at {}", dest.display())),
+                Err(err) => warnings.push(format!("cannot keep the backup an interrupted run left at {name}: {err}")),
+            }
+        }
+    }
+    rotate(state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
+}
+
+/// Finish a restore of Local Storage that a crash or a forced quit cut short (it left a note, see
+/// [`RESTORE_NOTE`]), under the database's lock and only while Claude is closed. An error when it
+/// cannot be finished, so that the caller does not read or write a half-restored database. A dry
+/// run only says it is there.
+fn finish_interrupted(dir: &Path, dry_run: bool, closed: &dyn Fn() -> bool, warnings: &mut Vec<String>) -> Result<()> {
+    if !dir.join(RESTORE_NOTE).exists() {
+        return Ok(());
+    }
+    if dry_run {
+        warnings.push("a restore of Local Storage that was cut short will be finished by the next real run".into());
+        return Ok(());
+    }
+    let Some(_lock) = DbLock::try_acquire(dir).ok().flatten() else {
+        bail!("a restore of Local Storage that was cut short is waiting to be finished, but its lock is held");
+    };
+    if !closed() {
+        bail!("a restore of Local Storage that was cut short is waiting to be finished, but Claude started");
+    }
+    if finish_interrupted_restore(dir).context("cannot finish a restore of Local Storage that was cut short")? {
+        warnings.push("finished a restore of Local Storage that an earlier run left half done".into());
+    }
+    Ok(())
 }
 
 /// Every list that takes part in sync, as `account/org` scope keys.
@@ -1228,15 +1670,31 @@ pub fn fingerprint(ctx: &Ctx) -> u64 {
     h.finish()
 }
 
-/// Run if `ctx` allows: Claude closed, and the lock ours.
+/// Run if `ctx` allows: Claude closed, and the lock ours. The same strict test as right before
+/// Local Storage is opened: a Claude that cannot be told apart from a running one counts as
+/// running, so a pass is not started only to be turned away at the end.
 pub fn sync(ctx: &Ctx, dry_run: bool) -> Result<Report> {
     let target = Target::of(ctx);
-    if desktop::detect(ctx).running {
-        return Ok(Report::new(Status::Deferred, "Claude is running; groups are merged when it is closed"));
+    // Say why it waits: Claude itself, or a `claude.exe` that cannot be inspected (of another user,
+    // or elevated), which is not told as "Claude is running" because it may not be.
+    let deferred = |why: desktop::Blocker| Report::new(Status::Deferred, why.message());
+    if let Some(why) = desktop::blocker(ctx) {
+        return Ok(deferred(why));
     }
     let scopes = scopes_of(ctx);
     let _lock = crate::apply::Lock::acquire(ctx, std::time::Duration::from_secs(30))?;
-    let report = run(&target, &scopes, dry_run)?;
+    // Waiting for the lock can take a while; Claude may have started meanwhile.
+    if let Some(why) = desktop::blocker(ctx) {
+        return Ok(deferred(why));
+    }
+    let mut cleared = Vec::new();
+    clear_interrupted(&target.state, dry_run, &mut cleared);
+    // A restore cut short by a crash is finished before anything reads the database, and nothing
+    // goes on while it cannot be.
+    finish_interrupted(&target.leveldb, dry_run, &|| desktop::blocker(ctx).is_none(), &mut cleared)?;
+    // Asked again right before Local Storage is opened in place.
+    let mut report = run_guarded(&target, &scopes, dry_run, &|| !desktop::may_be_running(ctx))?;
+    report.warnings.splice(0..0, cleared);
     for w in &report.warnings {
         ctx.log(format!("warning: groups: {w}"));
     }
@@ -1618,8 +2076,420 @@ mod tests {
         let before = fx.store_scope("a/o");
         fx.write(&[("a/o", entry(&[("zzz", "other")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
         assert_ne!(fx.store_scope("a/o"), before);
+        // A log the backup lacks would replay what is being undone: it goes too.
+        fs::write(fx.target.leveldb.join("999999.log"), b"").unwrap();
         restore_db_dir(&backup, &fx.target.leveldb).unwrap();
         assert_eq!(fx.store_scope("a/o"), before);
+        let backup_files: BTreeMap<String, Vec<u8>> = fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        assert_eq!(fx.files(), backup_files, "exactly the backup's files, nothing staged left over");
+    }
+
+    /// A backup that is no database is never put back; what a cut-short restore staged is cleared
+    /// and never copied into a backup.
+    #[test]
+    fn a_restore_needs_a_whole_backup_and_clears_what_was_staged() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let empty = fx.target.state.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let files = fx.files();
+        let err = restore_db_dir(&empty, dir).unwrap_err();
+        assert!(format!("{err:#}").contains("CURRENT"), "{err:#}");
+        assert_eq!(fx.files(), files, "the database stays as it was");
+
+        let stale = dir.join(format!("{RESTORE_PREFIX}000005.ldb"));
+        fs::write(&stale, b"stale").unwrap();
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        assert!(!backup.join(format!("{RESTORE_PREFIX}000005.ldb")).exists(), "not copied into a backup");
+        restore_db_dir(&backup, dir).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(ids(&fx.store_scope("a/o")), ["g1"]);
+    }
+
+    /// A restore cut short after some renames is finished from its note: the database ends up as
+    /// the backup was, nothing stays staged, and the note is gone.
+    #[test]
+    fn a_restore_cut_short_is_finished_from_its_note() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let before = fx.store_scope("a/o");
+        fx.write(&[("a/o", entry(&[("zzz", "other")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        assert_ne!(fx.store_scope("a/o"), before);
+        let names = stage_restore(&backup, dir).unwrap();
+        assert!(dir.join(RESTORE_NOTE).is_file());
+        // Cut short: only the first staged file reached its place.
+        fs::rename(staged_path(dir, &names[0]), dir.join(&names[0])).unwrap();
+        assert!(finish_interrupted_restore(dir).unwrap());
+        assert_eq!(fx.store_scope("a/o"), before);
+        let backup_files: BTreeMap<String, Vec<u8>> = fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        assert_eq!(fx.files(), backup_files, "exactly the backup's files: no note, nothing staged");
+        assert!(!finish_interrupted_restore(dir).unwrap(), "nothing left to finish");
+    }
+
+    /// A note is read back from disk: one that names a path outside the folder, or the lock, is
+    /// refused before anything is renamed or deleted.
+    #[test]
+    fn a_note_that_points_outside_the_folder_is_refused() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::create_dir_all(&fx.target.state).unwrap();
+        let precious = fx.target.state.join("precious");
+        fs::write(&precious, b"keep").unwrap();
+        for bad in ["../precious", "..", "sub/dir", "LOCK", ""] {
+            let note = RestoreNote { version: 1, files: vec![bad.into(), "CURRENT".into()] };
+            fs::write(dir.join(RESTORE_NOTE), serde_json::to_vec(&note).unwrap()).unwrap();
+            let err = finish_interrupted_restore(dir).unwrap_err();
+            assert!(format!("{err:#}").contains("not one this program wrote"), "{bad:?}: {err:#}");
+        }
+        assert_eq!(fs::read(&precious).unwrap(), b"keep");
+        fs::write(dir.join(RESTORE_NOTE), b"not json").unwrap();
+        assert!(finish_interrupted_restore(dir).is_err());
+    }
+
+    /// Group sync finishes a cut-short restore before it reads the database, then goes on.
+    #[test]
+    fn sync_finishes_a_cut_short_restore_before_it_reads_anything() {
+        let (fx, ctx) = sync_fixture();
+        let dir = &fx.target.leveldb;
+        let state = ctx.paths.state_dir.join("groups");
+        let backup = state.join("old-backup");
+        copy_db_dir(dir, &backup).unwrap();
+        {
+            // What the undone write had put in.
+            let mut db = open_db(dir).unwrap();
+            db.put(&key_of("stray"), &encode_string("1")).unwrap();
+            db.close().unwrap();
+        }
+        let names = stage_restore(&backup, dir).unwrap();
+        fs::rename(staged_path(dir, &names[0]), dir.join(&names[0])).unwrap();
+        let report = sync(&ctx, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert!(report.warnings.iter().any(|w| w.contains("half done")), "{:?}", report.warnings);
+        assert!(!dir.join(RESTORE_NOTE).exists());
+        assert_eq!(fx.read().text("stray"), None, "the stray write is gone");
+        assert_eq!(ids(&fx.store_scope(B)), ["g1"]);
+    }
+
+    /// A copy that is not whole is found out when it is made: a file that is shorter, or missing.
+    #[test]
+    fn a_copy_that_is_not_whole_is_found_out_when_it_is_made() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        let copy = fx.target.state.join("copy");
+        copy_db_dir(dir, &copy).unwrap();
+        verify_copy(dir, &copy).unwrap();
+        let (biggest, len) = db_files(&copy).unwrap().into_iter().max_by_key(|(_, l)| *l).unwrap();
+        assert!(len > 1);
+        fs::OpenOptions::new().write(true).open(copy.join(&biggest)).unwrap().set_len(len - 1).unwrap();
+        let err = verify_copy(dir, &copy).unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+        fs::remove_file(copy.join(&biggest)).unwrap();
+        assert!(verify_copy(dir, &copy).is_err());
+    }
+
+    /// The kept copies are listed (temporary ones and strangers are not), and one is put back with
+    /// what was there kept, the merge record set aside, and nothing touched while Claude runs.
+    #[test]
+    fn a_kept_copy_can_be_listed_and_put_back() {
+        let (fx, ctx) = sync_fixture();
+        let dir = &fx.target.leveldb;
+        let state = ctx.paths.state_dir.join("groups");
+        let name = "leveldb-backup-20260101-000000";
+        copy_db_dir(dir, &state.join(name)).unwrap();
+        fs::create_dir_all(state.join("leveldb-backup-20260102-000000.tmp")).unwrap();
+        fs::create_dir_all(state.join("not-a-backup")).unwrap();
+        let listed = list_backups(&ctx);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!((listed[0].name.as_str(), listed[0].kind), (name, BackupKind::BeforeAWrite));
+        {
+            let mut db = open_db(dir).unwrap();
+            db.put(&key_of("stray"), &encode_string("1")).unwrap();
+            db.close().unwrap();
+        }
+        fs::write(state.join("groups-base.json"), b"{}").unwrap();
+
+        assert!(restore_backup(&ctx, "nope").is_err());
+        assert!(restore_backup(&ctx, "../groups").is_err(), "only a listed name is put back");
+        let running = Ctx::new(
+            ctx.paths.clone(),
+            Config::default(),
+            FakeDesktop { running: Some(true), active: None },
+            LogSink::Silent,
+        );
+        let err = restore_backup(&running, name).unwrap_err();
+        assert!(format!("{err:#}").contains("must be closed"), "{err:#}");
+        assert_eq!(fx.read().text("stray").as_deref(), Some("1"), "nothing was touched");
+
+        let done = restore_backup(&ctx, name).unwrap();
+        assert_eq!(fx.read().text("stray"), None, "put back");
+        assert!(done.before.is_dir());
+        assert!(list_backups(&ctx).iter().any(|b| b.kind == BackupKind::BeforeARestore));
+        assert!(done.base_set_aside.is_some() && !state.join("groups-base.json").exists());
+        let probe = fx.target.state.join("probe");
+        copy_db_dir(&done.before, &probe).unwrap();
+        let mut db = open_db(&probe).unwrap();
+        let kept = db.get(&key_of("stray")).map(|v| decode_string(&v).unwrap());
+        db.close().unwrap();
+        assert_eq!(kept.as_deref(), Some("1"), "what was there is kept");
+    }
+
+    fn key_of(name: &str) -> Vec<u8> {
+        [map_key_prefix(ORIGIN), encode_string(name)].concat()
+    }
+
+    /// Claude starts after the last check and holds the database (its lock) and writes to it: the
+    /// run is refused the lock, fails without touching the database, and its copy from before (of a
+    /// database it never changed) is not kept among the backups.
+    #[test]
+    fn a_database_someone_else_holds_is_never_put_back() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        // The database is Claude's from here on; the checks before the run said it was closed.
+        let claude = std::cell::RefCell::new(DB::open(&fx.target.leveldb, Options::default()).unwrap());
+        let claude_writes = || {
+            claude.borrow_mut().put(&key_of("written-by-claude"), &encode_string("yes")).unwrap();
+            claude.borrow_mut().flush().unwrap();
+            true
+        };
+        assert!(claude_writes());
+        let err = run_guarded(&fx.target, &scopes, false, &|| true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("nothing was written"), "{msg}");
+        claude.into_inner().close().unwrap();
+        let o = fx.read();
+        assert_eq!(o.text("written-by-claude").as_deref(), Some("yes"), "Claude's write survives");
+        assert!(fx.store_scope("b/o")["groups"].as_array().unwrap().is_empty(), "ours never landed");
+        let state: Vec<String> =
+            fs::read_dir(&fx.target.state).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        assert!(state.iter().all(|n| !n.starts_with("leveldb-")), "no copy rotates real backups out: {state:?}");
+        assert!(!fx.target.state.join("groups-base.json").exists(), "no base for a merge that did not land");
+    }
+
+    /// A lock someone else holds is met before the database is opened, so not one of its files
+    /// changes: not `LOG` (the crate renames it on open), not `LOCK`.
+    #[test]
+    fn a_held_lock_is_seen_before_anything_is_opened() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::write(dir.join("LOCK"), b"held").unwrap();
+        let all = || -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    // On Windows a held `LOCK` cannot be read: its size and time tell instead.
+                    let body = match name.as_str() {
+                        "LOCK" => {
+                            let meta = e.metadata().unwrap();
+                            format!("{:?}", (meta.len(), meta.modified().unwrap())).into_bytes()
+                        }
+                        _ => fs::read(e.path()).unwrap(),
+                    };
+                    (name, body)
+                })
+                .collect()
+        };
+        assert!(all().contains_key("LOG"));
+        let held = DbLock::try_acquire(dir).unwrap().expect("free");
+        let before = all();
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let ops = vec![(key_of("k"), encode_string("1"))];
+        let (left, err) = write_db(dir, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::Untouched, "{err:#}");
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
+        assert_eq!(all(), before, "not one file of the database changed");
+        drop(held);
+    }
+
+    /// Not a test on its own: holds a POSIX record lock on the file named in
+    /// `COMPANION_TEST_HOLD_RECORD_LOCK`, as Chromium's LevelDB locks `LOCK` on Linux and macOS,
+    /// until its standard input closes. `a_record_lock_held_elsewhere_is_seen` runs it in a
+    /// process of its own, since such a lock is not reported to the process that holds it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_record_lock_held_elsewhere_is_seen"]
+    fn hold_a_record_lock() {
+        use std::io::Read as _;
+        use std::os::unix::io::AsRawFd;
+        let Some(path) = std::env::var_os("COMPANION_TEST_HOLD_RECORD_LOCK") else { return };
+        let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) }, 0, "lock");
+        println!("\nRECORD-LOCK-HELD");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    }
+
+    /// On Linux and macOS, Chromium locks `LOCK` with `fcntl`, which `flock` does not see. Played
+    /// by another process holding such a lock: the lock is refused, the database is not opened, and
+    /// not one of its files changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_lock_held_elsewhere_is_seen() {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let dir = &fx.target.leveldb;
+        fs::write(dir.join("LOCK"), b"").unwrap();
+        let all = || -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+                .collect()
+        };
+        assert!(DbLock::try_acquire(dir).unwrap().is_some(), "free so far");
+        let mut claude = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "groups::tests::hold_a_record_lock", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("COMPANION_TEST_HOLD_RECORD_LOCK", dir.join("LOCK"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(claude.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("RECORD-LOCK-HELD") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the lock holder stopped");
+        }
+        let before = all();
+        assert!(DbLock::try_acquire(dir).unwrap().is_none(), "held elsewhere");
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(dir, &backup).unwrap();
+        let ops = vec![(key_of("k"), encode_string("1"))];
+        let (left, err) = write_db(dir, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::Untouched, "{err:#}");
+        assert!(format!("{err:#}").contains("in use"), "{err:#}");
+        assert_eq!(all(), before, "not one file of the database changed");
+        drop(claude.stdin.take());
+        assert!(claude.wait().unwrap().success());
+        assert!(DbLock::try_acquire(dir).unwrap().is_some(), "free again");
+    }
+
+    /// A run opens Local Storage without an info log, so Desktop's `LOG` stays as it was.
+    #[test]
+    fn a_run_leaves_the_info_log_alone() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let log = fs::read(fx.target.leveldb.join("LOG")).unwrap();
+        let old = fs::read(fx.target.leveldb.join("LOG.old")).ok();
+        let report = run(&fx.target, &scopes, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert_eq!(fs::read(fx.target.leveldb.join("LOG")).unwrap(), log);
+        assert_eq!(fs::read(fx.target.leveldb.join("LOG.old")).ok(), old);
+    }
+
+    /// A write that does not read back is put back, but only while the lock can be taken again
+    /// and Claude is still closed; otherwise the database is left as it is, and the copy from
+    /// before is kept under a name no rotation removes.
+    #[test]
+    fn a_failed_write_is_put_back_only_while_it_is_ours() {
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "x")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let backup = fx.target.state.join("backup");
+        copy_db_dir(&fx.target.leveldb, &backup).unwrap();
+        // The same key twice: the first value cannot read back.
+        let ops = vec![(key_of("k"), encode_string("1")), (key_of("k"), encode_string("2"))];
+        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &|| true).unwrap_err();
+        assert_eq!(left, Left::PutBack, "{err:#}");
+        assert_eq!(fx.read().text("k"), None, "put back");
+
+        // Claude starts after the write: hands off.
+        let calls = std::cell::Cell::new(0);
+        let closed_once = || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        };
+        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &closed_once).unwrap_err();
+        assert_eq!(left, Left::Unknown, "{err:#}");
+        assert!(format!("{err:#}").contains("not put back"), "{err:#}");
+        assert_eq!(fx.read().text("k").as_deref(), Some("2"), "left as it is");
+
+        for i in 0..LEVELDB_BACKUPS_KEPT + 2 {
+            fs::create_dir_all(fx.target.state.join(format!("leveldb-backup-20000101-00000{i}"))).unwrap();
+        }
+        for i in 0..LEVELDB_UNRESTORED_KEPT + 2 {
+            fs::create_dir_all(fx.target.state.join(format!("leveldb-unrestored-20000101-0000{i:02}"))).unwrap();
+        }
+        let kept = keep_failed_backup(&fx.target.state, &backup, Left::Unknown).unwrap();
+        assert!(kept.file_name().unwrap().to_string_lossy().starts_with("leveldb-unrestored-"));
+        rotate(&fx.target.state, "leveldb-backup-", LEVELDB_BACKUPS_KEPT);
+        assert!(kept.is_dir() && !backup.exists());
+        let unrestored = fs::read_dir(&fx.target.state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("leveldb-unrestored-"))
+            .count();
+        assert_eq!(unrestored, LEVELDB_UNRESTORED_KEPT, "the oldest go");
+    }
+
+    /// Never opened in place when the last check says Claude runs.
+    #[test]
+    fn the_last_check_before_opening_counts() {
+        let scopes = names(&["a/o", "b/o"]);
+        let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
+        let files = fx.files();
+        let err = run_guarded(&fx.target, &scopes, false, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("Claude started"), "{err:#}");
+        assert_eq!(fx.files(), files);
+    }
+
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001/0a0a0a0a-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002/0b0b0b0b-0000-4000-8000-000000000002";
+
+    /// A Desktop data folder (Local Storage at the fixture root) with two linked accounts, and a
+    /// context with Claude closed whose every path stays inside the temp folder.
+    fn sync_fixture() -> (Fixture, Ctx) {
+        let fx = Fixture::new(&[(A, entry(&[("g1", "Work")], &[])), (B, entry(&[], &[]))], &[], A);
+        let root = fx._root.path();
+        for scope in [A, B] {
+            fs::create_dir_all(root.join("claude-code-sessions").join(scope)).unwrap();
+        }
+        let mut paths = Paths::new(root.to_path_buf(), root.join("companion-state"));
+        paths.desktop_logs = root.join("logs");
+        paths.projects = vec![root.join("projects")];
+        paths.claude_settings = root.join("claude-settings.json");
+        paths.managed_settings = root.join("managed-settings");
+        paths.claude_json = root.join("claude.json");
+        let fake = FakeDesktop { running: Some(false), active: None };
+        let ctx = Ctx::new(paths, Config::default(), fake, LogSink::Silent);
+        assert_eq!(scopes_of(&ctx), [A, B]);
+        (fx, ctx)
+    }
+
+    #[test]
+    fn leftovers_of_an_interrupted_run_are_cleared() {
+        let (fx, ctx) = sync_fixture();
+        let state = ctx.paths.state_dir.join("groups");
+        let read = state.join("leveldb-read-20261216-101010-42.tmp");
+        let backup = state.join("leveldb-backup-20261216-101010-42.tmp");
+        for d in [&read, &backup] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        }
+        // A dry run leaves them be.
+        let report = sync(&ctx, true).unwrap();
+        assert_eq!(report.status, Status::WouldUpdate, "{report:?}");
+        assert!(read.exists() && backup.exists());
+        let report = sync(&ctx, false).unwrap();
+        assert_eq!(report.status, Status::Updated, "{report:?}");
+        assert!(!read.exists() && !backup.exists());
+        assert!(state.join("leveldb-backup-20261216-101010-42-interrupted").join("CURRENT").is_file());
+        assert!(report.warnings.iter().any(|w| w.contains("interrupted")), "{:?}", report.warnings);
+        assert_eq!(ids(&fx.store_scope(B)), ["g1"]);
     }
 
     #[test]

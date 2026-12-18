@@ -430,6 +430,12 @@ enum Cmd {
         dry_run: bool,
         #[arg(long)]
         json: bool,
+        /// List the copies of Claude's Local Storage kept from before a change
+        #[arg(long, conflicts_with_all = ["restore", "dry_run"])]
+        backups: bool,
+        /// Put one of those copies back (Claude must be closed; `--backups` lists them)
+        #[arg(long, value_name = "NAME", conflicts_with = "dry_run")]
+        restore: Option<String>,
     },
     /// Show or change settings
     Config {
@@ -616,7 +622,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Groups { dry_run, json } => groups_cmd(&ctx, dry_run, json),
+        Cmd::Groups { backups: true, json, .. } => groups_backups(&ctx, json),
+        Cmd::Groups { restore: Some(name), .. } => groups_restore(&ctx, &name),
+        Cmd::Groups { dry_run, json, .. } => groups_cmd(&ctx, dry_run, json),
         Cmd::Config { exclude, include, auto_join, notify, groups } => {
             let mut cfg = ctx.config();
             let before = cfg.clone();
@@ -731,6 +739,48 @@ fn groups_cmd(ctx: &Ctx, dry_run: bool, json: bool) -> Result<()> {
     if !ctx.config().sync_groups {
         println!("Background sync leaves groups alone until you turn it on: `claude-companion config --groups on`.");
     }
+    Ok(())
+}
+
+/// `groups --backups`: the copies of Claude's Local Storage kept from before a change.
+fn groups_backups(ctx: &Ctx, json: bool) -> Result<()> {
+    let backups = groups::list_backups(ctx);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&backups)?);
+        return Ok(());
+    }
+    if backups.is_empty() {
+        println!("No copies of Claude's Local Storage are kept yet; one is made each time `groups` changes it.");
+        return Ok(());
+    }
+    for b in &backups {
+        let why = match b.kind {
+            groups::BackupKind::BeforeAWrite => "before a change",
+            groups::BackupKind::AfterAFailure => "before a change that failed and could not be undone",
+            groups::BackupKind::Interrupted => "left by a run that was cut short",
+            groups::BackupKind::BeforeARestore => "what was there before a copy was put back",
+        };
+        println!("{}  ({} files, {} KB; {why})", b.name, b.files, b.bytes.div_ceil(1024));
+    }
+    println!("\nTo put one back, close Claude and run `claude-companion groups --restore <name>`.");
+    Ok(())
+}
+
+/// `groups --restore NAME`: put a kept copy of Local Storage back.
+fn groups_restore(ctx: &Ctx, name: &str) -> Result<()> {
+    let done = groups::restore_backup(ctx, name)?;
+    println!("Put back {name}.");
+    println!("What Local Storage held just before is kept at {}.", done.before.display());
+    if let Some(base) = &done.base_set_aside {
+        println!(
+            "The record of the last merge was set aside ({}), so the next `groups` only adds groups and deletes none.",
+            base.display()
+        );
+    }
+    println!(
+        "Only Local Storage was put back. Claude's config file keeps what the last merge wrote to it (a copy from before is in the groups folder as config-backup-*.json); the next `groups` run mirrors it again."
+    );
+    println!("Start Claude to check your groups. `groups --backups` lists every copy.");
     Ok(())
 }
 

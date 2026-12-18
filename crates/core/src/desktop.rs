@@ -109,6 +109,84 @@ pub fn is_running(ctx: &Ctx) -> bool {
     process::desktop_running().unwrap_or(true)
 }
 
+/// Whose session a Claude process that cannot be inspected runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// The session this program runs in: most likely a Claude started as administrator.
+    YourSession,
+    /// Another signed-in user's session on this computer (also a remote desktop session).
+    AnotherSession,
+    /// Its session could not be told either.
+    Unsure,
+}
+
+/// What may be keeping a run away from Desktop's own databases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    /// Claude Desktop is running.
+    Claude,
+    /// A `claude.exe` that this program may not inspect, so it cannot be told from Desktop. Only
+    /// on Windows, where one of another user, or an elevated one, cannot be opened.
+    Uninspectable(Whose),
+    /// The list of running programs could not be read, so nothing can be said.
+    Unknown,
+}
+
+impl Blocker {
+    /// What is in the way, without saying what happens next (for a restore, which does not wait).
+    pub fn what(self) -> &'static str {
+        match self {
+            Blocker::Claude => "Claude is running",
+            Blocker::Uninspectable(Whose::YourSession) => {
+                "a claude.exe in your own Windows session cannot be inspected (it was probably started as administrator)"
+            }
+            Blocker::Uninspectable(Whose::AnotherSession) => "a claude.exe in another user's Windows session cannot be inspected",
+            Blocker::Uninspectable(Whose::Unsure) => {
+                "a claude.exe cannot be inspected (it may belong to another user or run as administrator)"
+            }
+            Blocker::Unknown => "the running programs could not be listed, so it cannot be told whether Claude is running",
+        }
+    }
+
+    /// What to tell a person, for a run that waits for Claude to be closed.
+    pub fn message(self) -> &'static str {
+        match self {
+            Blocker::Claude => "Claude is running; groups are merged when it is closed",
+            Blocker::Uninspectable(Whose::YourSession) => {
+                "A claude.exe in your own Windows session cannot be inspected (it was probably started as \
+                 administrator), so it cannot be told from Claude Desktop. Groups are merged when it is closed"
+            }
+            Blocker::Uninspectable(Whose::AnotherSession) => {
+                "A claude.exe in another user's Windows session cannot be inspected, so it cannot be told from \
+                 Claude Desktop. Groups are merged when it is closed (sign that user out, or close Claude there)"
+            }
+            Blocker::Uninspectable(Whose::Unsure) => {
+                "A claude.exe cannot be inspected (it may belong to another user or run as administrator), so it \
+                 cannot be told from Claude Desktop. Groups are merged when it is closed"
+            }
+            Blocker::Unknown => {
+                "The running programs could not be listed, so it cannot be told whether Claude is running. \
+                 Groups are merged when that works again"
+            }
+        }
+    }
+}
+
+/// What may be running that [`is_running`] does not count: for opening Desktop's own databases, a
+/// Claude process that cannot be inspected counts too (on Windows, a `claude.exe` this user may not
+/// query). `None` when nothing is in the way.
+pub fn blocker(ctx: &Ctx) -> Option<Blocker> {
+    if let Some(r) = ctx.fake.running {
+        return r.then_some(Blocker::Claude);
+    }
+    process::desktop_blocker()
+}
+
+/// [`blocker`] as a yes or no.
+pub fn may_be_running(ctx: &Ctx) -> bool {
+    blocker(ctx).is_some()
+}
+
 /// Why Claude could not be made ready for a change to its sign-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotReady {
@@ -655,15 +733,69 @@ mod process {
 
     /// Whether `path` (lower case, backslashes) is the Claude Desktop program rather than the
     /// Claude Code CLI, which is also called claude.exe. Desktop lives in
-    /// `...\AnthropicClaude\app-<version>\` (the installer's build) or in a Store package.
+    /// `...\AnthropicClaude\app-<version>\` (the installer's build) or in a Store package of
+    /// either family [`crate::paths::is_claude_package`] accepts (`Claude_…`, `AnthropicPBC.Claude_…`).
     #[cfg(any(windows, test))]
     pub(super) fn is_desktop_exe(path: &str) -> bool {
-        path.contains("anthropicclaude") || path.contains("\\windowsapps\\claude") || path.contains("\\app-")
+        path.contains("anthropicclaude")
+            || path.contains("\\windowsapps\\claude")
+            || path.contains("\\windowsapps\\anthropicpbc.claude")
+            || path.contains("\\app-")
+    }
+
+    /// Whose session a `claude.exe` that cannot be inspected runs in, from the session this program
+    /// runs in and the one it runs in (`None` when a session could not be read).
+    #[cfg(any(windows, test))]
+    pub(super) fn whose(mine: Option<u32>, theirs: Option<u32>) -> super::Whose {
+        match (mine, theirs) {
+            (Some(a), Some(b)) if a == b => super::Whose::YourSession,
+            (Some(_), Some(_)) => super::Whose::AnotherSession,
+            _ => super::Whose::Unsure,
+        }
+    }
+
+    /// What one pass over the `claude.exe` processes found.
+    #[cfg(windows)]
+    struct Scan {
+        /// Claude Desktop's processes as (pid, parent pid).
+        desktop: Vec<(u32, u32)>,
+        /// The pids of `claude.exe` processes whose path cannot be read (one of another user, or an
+        /// elevated one, cannot be opened), so they cannot be told from Desktop.
+        uninspectable: Vec<u32>,
     }
 
     /// Claude Desktop's processes as (pid, parent pid).
     #[cfg(windows)]
     fn processes() -> Option<Vec<(u32, u32)>> {
+        scan().map(|s| s.desktop)
+    }
+
+    #[cfg(windows)]
+    fn session_of(pid: u32) -> Option<u32> {
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        let mut session = 0u32;
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+    }
+
+    #[cfg(windows)]
+    pub fn desktop_blocker() -> Option<super::Blocker> {
+        use super::Blocker;
+        let Some(scan) = scan() else { return Some(Blocker::Unknown) };
+        if !scan.desktop.is_empty() {
+            return Some(Blocker::Claude);
+        }
+        let mine = session_of(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() });
+        // Say the most telling thing when there are several: another user's, then an elevated one.
+        let all: Vec<super::Whose> = scan.uninspectable.iter().map(|pid| whose(mine, session_of(*pid))).collect();
+        [super::Whose::AnotherSession, super::Whose::YourSession, super::Whose::Unsure]
+            .into_iter()
+            .find(|w| all.contains(w))
+            .map(Blocker::Uninspectable)
+    }
+
+    /// Every `claude.exe` in one pass: Desktop's, and the ones that cannot be inspected.
+    #[cfg(windows)]
+    fn scan() -> Option<Scan> {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -679,23 +811,28 @@ mod process {
             }
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            let mut found = Vec::new();
+            let mut found = Scan { desktop: Vec::new(), uninspectable: Vec::new() };
             let mut ok = Process32FirstW(snap, &mut entry) != 0;
             while ok {
                 let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if exe.eq_ignore_ascii_case("claude.exe") {
                     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    let mut path = None;
                     if !handle.is_null() {
                         let mut buf = [0u16; 1024];
                         let mut size = buf.len() as u32;
                         if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0 {
-                            let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
-                            if is_desktop_exe(&path) {
-                                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                            }
+                            path = Some(String::from_utf16_lossy(&buf[..size as usize]).to_lowercase());
                         }
                         CloseHandle(handle);
+                    }
+                    match path.as_deref() {
+                        Some(path) if is_desktop_exe(path) => {
+                            found.desktop.push((entry.th32ProcessID, entry.th32ParentProcessID))
+                        }
+                        Some(_) => {} // the Claude Code CLI, or anything else called claude.exe
+                        None => found.uninspectable.push(entry.th32ProcessID),
                     }
                 }
                 ok = Process32NextW(snap, &mut entry) != 0;
@@ -813,6 +950,16 @@ mod process {
         None
     }
 
+    /// Elsewhere every Claude process the table shows is inspected already.
+    #[cfg(not(windows))]
+    pub fn desktop_blocker() -> Option<super::Blocker> {
+        match desktop_running() {
+            Some(true) => Some(super::Blocker::Claude),
+            Some(false) => None,
+            None => Some(super::Blocker::Unknown),
+        }
+    }
+
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn ask_to_quit() {}
 
@@ -845,6 +992,53 @@ mod tests {
         ));
         assert!(!process::is_desktop_exe(r"c:\users\a\.local\bin\claude.exe"));
         assert!(!process::is_desktop_exe(r"c:\users\a\appdata\roaming\npm\claude.exe"));
+        // The other Store family `paths::is_claude_package` accepts.
+        assert!(process::is_desktop_exe(
+            r"c:\program files\windowsapps\anthropicpbc.claude_1.0.0.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+        ));
+    }
+
+    /// A `claude.exe` that cannot be inspected is blamed on the right session: another user's, an
+    /// elevated one in this session, or neither known.
+    #[test]
+    fn an_uninspectable_claude_is_told_by_its_session() {
+        assert_eq!(process::whose(Some(1), Some(1)), Whose::YourSession);
+        assert_eq!(process::whose(Some(1), Some(3)), Whose::AnotherSession);
+        assert_eq!(process::whose(None, Some(3)), Whose::Unsure);
+        assert_eq!(process::whose(Some(1), None), Whose::Unsure);
+    }
+
+    /// Every reason a run waits has words of its own, and only one of them says Claude is running.
+    #[test]
+    fn every_blocker_says_what_it_is() {
+        let all = [
+            Blocker::Claude,
+            Blocker::Uninspectable(Whose::YourSession),
+            Blocker::Uninspectable(Whose::AnotherSession),
+            Blocker::Uninspectable(Whose::Unsure),
+            Blocker::Unknown,
+        ];
+        let messages: std::collections::BTreeSet<&str> = all.iter().map(|b| b.message()).collect();
+        assert_eq!(messages.len(), all.len(), "no two share a message");
+        assert!(Blocker::Claude.message().starts_with("Claude is running"));
+        for other in &all[1..] {
+            assert!(!other.message().starts_with("Claude is running"), "{other:?}");
+        }
+        assert!(Blocker::Uninspectable(Whose::YourSession).message().contains("administrator"));
+        assert!(Blocker::Uninspectable(Whose::AnotherSession).message().contains("another user"));
+    }
+
+    #[test]
+    fn the_fake_desktop_says_claude_or_nothing() {
+        use crate::{Config, FakeDesktop, LogSink, Paths};
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx_with = |running| {
+            let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("state"));
+            Ctx::new(paths, Config::default(), FakeDesktop { running: Some(running), active: None }, LogSink::Silent)
+        };
+        assert_eq!(blocker(&ctx_with(true)), Some(Blocker::Claude));
+        assert!(may_be_running(&ctx_with(true)));
+        assert_eq!(blocker(&ctx_with(false)), None);
     }
 
     #[test]
