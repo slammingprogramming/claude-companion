@@ -14,6 +14,14 @@
 - [ ] I did not test on my real Claude setup, and nothing personal is in the code, tests or logs
 - [ ] Nothing reads inside a sign-in (see CONTRIBUTING.md)
 
+## AI assistance
+
+<!-- If an AI agent helped, name the model, the harness (for example Claude Code), or both. Commits
+made with an agent must end with a `Co-Authored-By:` trailer naming each model that did the work in
+that commit, the orchestrating model first if there are several. See CONTRIBUTING.md. -->
+
+- [ ] No AI agent was used, **or** every commit it touched carries `Co-Authored-By:` trailers
+
 ## Tried on
 
 <!-- Windows / macOS / Linux, and what you actually ran. Say what you could not try. -->
