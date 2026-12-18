@@ -100,6 +100,15 @@ projects (see [NOTICE.md](NOTICE.md)). By sending a contribution you agree that 
 same way, and that you have the right to send it. Files taken from another project keep that
 project's copyright header and need an entry in `NOTICE.md`.
 
+**Offered upstream under MIT as well.** Much of this project comes from MIT-licensed
+[cc-same](https://github.com/songkeys/cc-same), and changes that also apply there are sent back
+(next section). So by sending a contribution you also agree that the maintainers may offer it, or
+the part of it that is yours, under the MIT licence as well, as a second licence alongside
+`AGPL-3.0-or-later`, to cc-same or to another MIT-licensed project it came from, with credit to you
+(your commits keep your authorship). Here it stays `AGPL-3.0-or-later`. If you would rather it
+stayed AGPL-only, say so in the pull request, and it is kept out of upstream offers. This is a
+statement of how contributions are licensed, not legal advice.
+
 ## Sending changes upstream
 
 This project is a hard fork of [cc-same](https://github.com/songkeys/cc-same). Fixes that also
