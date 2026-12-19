@@ -1740,6 +1740,27 @@ mod tests {
         panic!("cannot open the fixture database: {}", last.unwrap());
     }
 
+    /// [`write_db`], asked again for up to two seconds while it refuses because the lock looks held
+    /// (see [`open_fixture_db`] for why that can be so for a moment). Nothing has been touched when
+    /// it refuses like that, so asking again is the same call.
+    fn write_db_when_free(
+        dir: &Path,
+        ops: &[(Vec<u8>, Vec<u8>)],
+        backup: &Path,
+        closed: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), (Left, anyhow::Error)> {
+        let mut result = write_db(dir, ops, backup, closed);
+        for _ in 0..100 {
+            match &result {
+                Err((Left::Untouched, e)) if format!("{e:#}").contains("is in use") => {}
+                _ => break,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            result = write_db(dir, ops, backup, closed);
+        }
+        result
+    }
+
     fn entry(groups: &[(&str, &str)], assign: &[(&str, &str)]) -> Value {
         let groups: Vec<Value> = groups.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
         let assign: Map<String, Value> = assign.iter().map(|(k, g)| (k.to_string(), json!(g))).collect();
@@ -2388,7 +2409,7 @@ mod tests {
         let backup = fx.target.state.join("backup");
         copy_db_dir(dir, &backup).unwrap();
         let ops = vec![(key_of("k"), encode_string("1"))];
-        let (left, err) = write_db(dir, &ops, &backup, &|| true).unwrap_err();
+        let (left, err) = write_db_when_free(dir, &ops, &backup, &|| true).unwrap_err();
         assert_eq!(left, Left::Untouched, "{err:#}");
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
         assert_eq!(all(), before, "not one file of the database changed");
@@ -2420,7 +2441,7 @@ mod tests {
         copy_db_dir(&fx.target.leveldb, &backup).unwrap();
         // The same key twice: the first value cannot read back.
         let ops = vec![(key_of("k"), encode_string("1")), (key_of("k"), encode_string("2"))];
-        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &|| true).unwrap_err();
+        let (left, err) = write_db_when_free(&fx.target.leveldb, &ops, &backup, &|| true).unwrap_err();
         assert_eq!(left, Left::PutBack, "{err:#}");
         assert_eq!(fx.read().text("k"), None, "put back");
 
@@ -2430,7 +2451,7 @@ mod tests {
             calls.set(calls.get() + 1);
             calls.get() == 1
         };
-        let (left, err) = write_db(&fx.target.leveldb, &ops, &backup, &closed_once).unwrap_err();
+        let (left, err) = write_db_when_free(&fx.target.leveldb, &ops, &backup, &closed_once).unwrap_err();
         assert_eq!(left, Left::Unknown, "{err:#}");
         assert!(format!("{err:#}").contains("not put back"), "{err:#}");
         assert_eq!(fx.read().text("k").as_deref(), Some("2"), "left as it is");
