@@ -115,3 +115,15 @@ This project is a hard fork of [cc-same](https://github.com/songkeys/cc-same). F
 apply there are best offered there too; a change that only exists here (Claude Code, MCP servers,
 Windows and Linux account switching and the rest of what the README lists) belongs in this
 repository.
+
+## Keeping up with cc-same
+
+cc-same keeps changing, and so that it is not forgotten, the *Upstream drift* workflow opens an issue every week we are behind it (and closes it when we are not). To catch up, merge, do not rebase, so the history stays shared and the next comparison only shows what is new:
+
+```sh
+git fetch upstream
+git switch -c sync/upstream-<version> origin/main
+git merge upstream/main
+```
+
+Version numbers in the Cargo files always conflict: keep ours. Keep cc-same's changelog sections as they are, in the history part of `CHANGELOG.md`, and give a change that matters to people here its own line under `## Unreleased` (and a release, if it is a fix). Run the tests before you open the pull request, which is merged with a merge commit so that cc-same's commits stay in our history.

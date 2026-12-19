@@ -1,0 +1,68 @@
+name: Upstream drift
+
+# Tells us when cc-same, the project this one forks from, has commits we do not have, so that
+# keeping pace is a task that shows up instead of one that has to be remembered. It opens one issue
+# while we are behind, keeps its list current, and closes it once we have caught up. It changes
+# nothing in the repository. How to catch up is in CONTRIBUTING.md ("Keeping up with cc-same").
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    name: Compare with cc-same
+    # Forks of this repository have no business opening issues about cc-same.
+    if: github.repository == 'slammingprogramming/claude-companion'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Compare with cc-same
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git remote add upstream https://github.com/songkeys/cc-same.git
+          git fetch --quiet upstream main
+          behind=$(git rev-list --count HEAD..upstream/main)
+          title="cc-same has commits we do not have"
+          number=$(gh issue list --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          echo "behind: $behind; open issue: ${number:-none}"
+
+          if [ "$behind" -eq 0 ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "Caught up with cc-same: nothing left to merge."
+            fi
+            exit 0
+          fi
+
+          {
+            echo "cc-same has $behind commit(s) that \`main\` does not have (newest first, at most 30 listed):"
+            echo
+            git log --max-count=30 --format='- `%h` %s (%an, %ad)' --date=short HEAD..upstream/main
+            echo
+            echo "Look at what they change before merging; a fix that matters to us, like cc-same 0.1.14's memory fix, may deserve its own changelog line and a release."
+            echo
+            echo "To catch up, merge (do not rebase), so the history stays shared and the next comparison only shows what is new. See *Keeping up with cc-same* in CONTRIBUTING.md:"
+            echo
+            echo '```'
+            echo "git fetch upstream"
+            echo "git switch -c sync/upstream-<version> origin/main"
+            echo "git merge upstream/main"
+            echo '```'
+            echo
+            echo "_Opened by the *Upstream drift* workflow (weekly, Mondays). It closes this issue once we have caught up._"
+          } > "$RUNNER_TEMP/body.md"
+
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi

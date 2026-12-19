@@ -60,6 +60,7 @@ jobs:
               LICENSES/*|docs/*) ;;
               .github/ISSUE_TEMPLATE/*|.github/pull_request_template.md|.github/CODEOWNERS|.github/FUNDING.yml|.github/dependabot.yml) ;;
               .github/workflows/codeql.yml) ;;
+              .github/workflows/upstream-drift.yml) ;;
               *) build=true ;;
             esac
           done <<< "$files"
