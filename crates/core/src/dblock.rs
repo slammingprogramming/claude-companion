@@ -202,13 +202,29 @@ impl Env for HeldElsewhere {
 mod tests {
     use super::*;
 
+    /// Whether the lock of `dir` can be taken soon after a [`DbLock`] was dropped. Tests run side
+    /// by side in one process, and one that starts a child process (see
+    /// `another_process_gets_the_record_lock`) can have the child hold a copy of this test's lock
+    /// file for the few milliseconds before it runs `exec`, which closes it. A `flock` lives as long
+    /// as any copy of the file does, so the lock can look held for that long after the drop. Not
+    /// a flaw of the lock: nothing but a test forks like that.
+    fn free_soon(dir: &Path) -> bool {
+        for _ in 0..100 {
+            if DbLock::try_acquire(dir).unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
     #[test]
     fn a_held_lock_keeps_a_second_taker_out_until_it_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let first = DbLock::try_acquire(dir.path()).unwrap().expect("free");
         assert!(DbLock::try_acquire(dir.path()).unwrap().is_none(), "held");
         drop(first);
-        assert!(DbLock::try_acquire(dir.path()).unwrap().is_some(), "free again");
+        assert!(free_soon(dir.path()), "free again");
     }
 
     /// Not a test on its own: tries to take a POSIX record lock on the file named in
@@ -297,6 +313,6 @@ mod tests {
             assert!(DbLock::try_acquire(&db_dir).unwrap().is_none(), "still held after closing round {round}");
         }
         drop(held);
-        assert!(DbLock::try_acquire(&db_dir).unwrap().is_some());
+        assert!(free_soon(&db_dir), "free after the lock is dropped");
     }
 }
