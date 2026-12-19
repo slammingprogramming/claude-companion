@@ -1723,6 +1723,23 @@ mod tests {
     use super::*;
     use crate::{Config, FakeDesktop, LogSink, Paths};
 
+    /// Open a fixture database with the crate's own environment, which locks it for itself. Tests
+    /// run side by side in one process, and on Linux one that starts a child process (see the lock
+    /// tests in `dblock`) can have the child hold a copy of another test's lock file for the few
+    /// milliseconds before it runs `exec`, so a database closed a moment ago can still look locked.
+    /// Only a test's own databases open this way; Claude's are never opened with this environment.
+    fn open_fixture_db(dir: &Path) -> DB {
+        let mut last = None;
+        for _ in 0..100 {
+            match DB::open(dir, Options::default()) {
+                Ok(db) => return db,
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("cannot open the fixture database: {}", last.unwrap());
+    }
+
     fn entry(groups: &[(&str, &str)], assign: &[(&str, &str)]) -> Value {
         let groups: Vec<Value> = groups.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
         let assign: Map<String, Value> = assign.iter().map(|(k, g)| (k.to_string(), json!(g))).collect();
@@ -1930,7 +1947,7 @@ mod tests {
                 json!({ "state": { "customGroupsByScope": by_scope, "lastSidebarScopeKey": last }, "version": 0 });
             let lss = json!({ "value": by_scope, "tabId": "t", "timestamp": 1 });
             let prefix = map_key_prefix(ORIGIN);
-            let mut db = DB::open(&self.target.leveldb, Options::default()).unwrap();
+            let mut db = open_fixture_db(&self.target.leveldb);
             let mut size = 0u64;
             let mut put = |name: &str, value: &str| {
                 let (k, v) = ([prefix.clone(), encode_string(name)].concat(), encode_string(value));
@@ -2057,7 +2074,7 @@ mod tests {
     fn a_database_without_group_keys_and_too_few_accounts_are_left_alone() {
         let fx = Fixture::new(&[], &[], "");
         {
-            let mut db = DB::open(&fx.target.leveldb, Options::default()).unwrap();
+            let mut db = open_fixture_db(&fx.target.leveldb);
             db.delete(&[map_key_prefix(ORIGIN), encode_string(STORE_KEY)].concat()).unwrap();
             db.delete(&[map_key_prefix(ORIGIN), encode_string(SCOPES_KEY)].concat()).unwrap();
             db.close().unwrap();
@@ -2256,7 +2273,7 @@ mod tests {
         let scopes = names(&["a/o", "b/o"]);
         let fx = Fixture::new(&[("a/o", entry(&[("g1", "Work")], &[])), ("b/o", entry(&[], &[]))], &[], "a/o");
         // The database is Claude's from here on; the checks before the run said it was closed.
-        let claude = std::cell::RefCell::new(DB::open(&fx.target.leveldb, Options::default()).unwrap());
+        let claude = std::cell::RefCell::new(open_fixture_db(&fx.target.leveldb));
         let claude_writes = || {
             claude.borrow_mut().put(&key_of("written-by-claude"), &encode_string("yes")).unwrap();
             claude.borrow_mut().flush().unwrap();
