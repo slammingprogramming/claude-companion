@@ -2,8 +2,8 @@
 
 ## Where Claude Desktop keeps your sessions
 
-Claude Desktop (macOS and Windows; unofficial builds on Linux) keeps one index of local Code
-sessions per **account and organization**:
+Claude Desktop (macOS, Windows and, in beta, Linux) keeps one index of local Code sessions per
+**account and organization**:
 
 ```
 <Claude data>/claude-code-sessions/<account-id>/<org-id>/
@@ -53,17 +53,22 @@ back into real ones.
 ## One writer at a time
 
 Copying between folders that Desktop also writes would race it, except that Desktop only ever writes
-**one** of them: the account it has loaded. Claude Companion builds on that:
+**one** of them: the account it has loaded, in one organization. Claude Companion builds on that:
 
-1. It works out which account Desktop has loaded, from the newest
+1. It works out which index Desktop has loaded, from the newest
    `[LocalSessionManager] Initialization succeeded — accountId=…, orgId=…` line in Desktop's
-   `main.log`, and `lastKnownAccountUuid` in its `config.json`. If Desktop is running but neither
-   can be read, every index counts as loaded. What the app calls open is narrower: the account
-   in `lastKnownAccountUuid`, since the newest log line can predate the last sign-in.
+   `main.log` (on Windows in `%LOCALAPPDATA%\Claude\logs`, or in the data folder with an older
+   Desktop: the newest one counts), and `lastKnownAccountUuid` in its `config.json`. Desktop writes
+   such a line whenever it loads an index: at the start, and when the account or the organization
+   changes. A line from before its process started is about an earlier run and doesn't count. Until
+   there is a newer one, every organization of the account in `config.json` counts as loaded, and
+   if Desktop is running but neither can be read, every index does. What the app calls open is
+   narrower: the account in `lastKnownAccountUuid`, since the newest log line can predate the
+   last sign-in.
 2. It never modifies an index Desktop has loaded. It copies that index's changes to all the
    others as they happen.
-3. After you switch accounts or quit, the index you left is caught up. A just-left account stays
-   read-only for 30 seconds while Desktop flushes it.
+3. After you switch accounts or organizations, or quit, the index you left is caught up. One that
+   Desktop just left stays read-only for 30 seconds while Desktop flushes it.
 4. An index Claude Companion has never seen (an account signing in for the first time, or every account
    on the very first run) is the one exception: sessions it lacks can be added while it is loaded,
    because nothing in it is overwritten. Desktop shows them after one restart, and the app tells
@@ -122,6 +127,10 @@ For every session:
 - **Hands off the unexpected.** Symlinks are never followed. Records whose `sessionId` does not
   match their file name, or that cannot be parsed, are left alone.
 - **One run at a time**, via an exclusive lock (`flock` / `LockFileEx`) on `<state>/lock`.
+- **What it remembers is kept.** `<state>/state.json` holds which indexes were synced before, the
+  collection files' contents at the last sync and the baseline snapshot's ID. When it is there but
+  cannot be read, nothing is synced, and it is never saved over, until it can be read again. An
+  index whose folder is gone is forgotten: when its account comes back, it joins like a new one.
 - **Re-checking.** While applying, Desktop's state is re-checked every 250 ms, in case it launches
   or switches accounts mid-run.
 
@@ -133,11 +142,22 @@ flashes), and a systemd user service on Linux, with an XDG autostart fallback. T
 exception: it registers its own executable where it is, because the app's signature covers that
 file only inside `Claude Companion.app`, and macOS refuses to run a copy of it anywhere else (0.1.0 and
 0.1.1 made that copy; the app sets such an agent up again when it opens). For the same reason it
-won't set the agent up while it runs from a disk image. The agent:
+won't set the agent up while it runs from a disk image.
 
-- polls a cheap fingerprint of the index folders and Desktop's `config.json` every 2 seconds;
-- waits up to 6 seconds for a burst of writes to settle, then syncs;
-- runs a full pass every minute anyway;
+On Windows, background sync can't be turned on or off from inside Claude, by a Claude Code session
+for example. Claude is an app package there, and Windows keeps the `Run` value and the new AppData
+folders made inside a package to that package: the agent would run until the next login and never
+start again. `claude-companion install` and `uninstall` say so and change nothing.
+
+The agent:
+
+- looks every 2 seconds, or every 10 while Claude is closed, at which account Claude has loaded and
+  at the modification times of the index folders, the collection files in them and Claude Companion's
+  settings. A folder's time tells of all its sessions, because Claude saves each through a
+  temporary file beside it, so the files themselves need no look;
+- when something changed, waits up to 6 seconds for a burst of writes to settle, then syncs. What
+  it writes itself does not count as a change;
+- syncs every 5 minutes anyway, and a minute after a sync that had errors;
 - writes a heartbeat to `<state>/agent.json` every 15 seconds, which the app reads.
 
 On macOS the LaunchAgent names the app it belongs to (`AssociatedBundleIdentifiers`), so System
@@ -211,32 +231,37 @@ and can be undone with **Undo** or `claude-companion retention --undo`. Don't se
 Claude Desktop keeps one sign-in: the claude.ai web session (the `Cookies` database and the
 `Local Storage`, `Session Storage`, `IndexedDB` and `WebStorage` folders) and the tokens it caches
 in `config.json` (`oauth:tokenCache`, `oauth:tokenCacheV2`, `lastKnownAccountUuid`), all encrypted
-with a key in the login keychain. Signing out ends that sign-in on the server, so switching by
-signing out and in again loses it.
+with a key in the login keychain (macOS) or the desktop's keyring (Linux). Signing out ends that
+sign-in on the server, so switching by signing out and in again loses it.
 
-Claude Companion switches without signing out (macOS for now):
+Claude Companion switches without signing out (macOS, Windows and Linux):
 
-1. It asks Claude to quit, the way the Dock does (SIGTERM, so no "control Claude" permission is
-   needed), waits for it and its helpers to exit and for its updater to finish, and takes the
-   sync lock. The other programs in Claude's app don't count: its crash reporter, for one, can
-   keep running after Claude quits. With work in progress, Claude asks first ("Claude is still
-   working"); Claude Companion reads the answer from Claude's `main.log`
+1. It asks Claude to quit, the way the Dock does (through AppKit, which needs no "control Claude"
+   permission; on a signal Claude quits without its question), waits for it and its helpers to
+   exit and for its updater to finish, and takes the sync lock. The other programs in Claude's app
+   don't count: its crash reporter, for one, can keep running after Claude quits. On Windows,
+   closing Claude's window leaves it in the tray and nothing from outside asks it to quit: quit it
+   from the tray, or ask for a forced quit (`--force`). With work in progress, Claude asks first
+   ("Claude is still working"); Claude Companion reads the answer in `main.log`
    (`vetoed by before-quit interceptor`, then `[updater-guard] restart deferred` for Wait for
    Claude). While Claude asks, Claude Companion says so and can stop waiting (Cancel in Claude leaves no
    trace to read; after ten minutes it gives up anyway); when the answer is to wait, it waits as
-   long as the work takes. Stopping changes nothing.
+   long as the work takes. Stopping changes nothing. On Linux Claude quits without asking, so the
+   window says beforehand that its work stops.
 2. It moves Claude's sign-in, as it is, to `<state>/logins/<account>` (a rename on the same disk;
    the account is `lastKnownAccountUuid`), and moves the target account's back in its place: the
    files as they were, and the `config.json` keys written back in Claude's own format.
    `bridge-state.json`, tied to the old account, is dropped; Claude makes it again.
 3. It starts Claude again if it was running. So does a switch that fails after Claude quit, with
    nothing changed. A switch from the window or the menu bar opens Claude even when it was closed;
-   `claude-companion switch` leaves a closed Claude closed.
+   `claude-companion switch` leaves a closed Claude closed. On Linux it runs `claude-desktop`, the
+   command of Anthropic's package, or the same command of a community build in the usual places;
+   where there is none, switching is off.
 
 Nothing is decrypted, read, refreshed or sent anywhere: Claude's own files move between two
-folders on the same Mac. Tokens rotate while Claude runs, so the sign-in being left is saved afresh
-at every switch, and a saved copy is put back only once. Every move is written to a journal first:
-a failed switch is undone, and one cut short (a crash) is undone or finished the next time.
+folders on the same computer. Tokens rotate while Claude runs, so the sign-in being left is saved
+afresh at every switch, and a saved copy is put back only once. Every move is written to a journal
+first: a failed switch is undone, and one cut short (a crash) is undone or finished the next time.
 
 To add an account, Claude Companion sets the current sign-in aside and restarts Claude on its sign-in page;
 signing in there goes through Anthropic's own flow as usual, and Claude Companion takes note once Claude has
@@ -271,9 +296,13 @@ Same kept sign-ins, are shown apart until Claude signs in to them once more.
 - An account can **sit out** of Next Account (`claude-companion disable`, or the check mark in its row's
   menu) and still be switched to by name, or **move** to another number (`claude-companion move`), trading
   places with the account that had it.
-- **Removing** an account (`claude-companion remove`, or its row's menu) forgets the sign-in kept for it. Its
-  sessions stay; the account Claude is signed in to cannot be removed, since it would join again at
-  once.
+- **Removing** an account (`claude-companion remove`, or its row's menu) forgets the sign-in kept
+  for it and takes it off the list. Its sessions stay, and the other accounts keep their copies
+  either way. With `--delete-sessions`, or the box in the window ticked, its folder is moved as well
+  from `claude-code-sessions` to `<state>/trash/<time>/code/<account>`; moved back within 30 days,
+  its sessions sync again, and the question before it says how many sessions have no other copy. The
+  account Claude is signed in to cannot be removed, since it would join again at once. One that
+  Claude just left has to wait a moment, as Claude may still be saving its sessions.
 
 ### Plan usage
 

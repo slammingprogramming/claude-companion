@@ -32,15 +32,19 @@ Inherited from cc-same 0.1.12 (see [NOTICE.md](NOTICE.md)):
 - Sync of local Code sessions, deletions, scheduled tasks and task suggestions across accounts,
   with snapshots, a 30-day trash, and atomic writes. Syncing needs no network access.
 - Background sync from login, with a tray / menu bar icon.
-- A numbered account list with aliases and plan usage, and **account switching on macOS**.
+- A numbered account list with aliases and plan usage, and **account switching** on macOS and, since
+  0.1.15, on Linux with Anthropic's package.
+- The other organizations of an account kept in step while Claude is open (0.1.16), and a background
+  agent that looks at folders instead of every session file, so it stays idle (0.1.16).
 - **Usage history** (new in this fork): Desktop keeps plan-usage readings for 30 days and Claude Code
   deletes old transcripts. Claude Companion copies both into a local SQLite database, so you can keep
   them for as long as you choose (2 years by default), graph every account against the others, and
   export them as CSV. Nothing leaves your computer.
-- **New in this fork:** account switching on **Windows and Linux** (including ending Claude from
-  the app or with `--force` where Windows keeps it in the tray). It is tested against stand-in
-  data and compiles on all three systems, but it has not yet been run against a real Claude
-  Desktop on Windows or Linux.
+- **New in this fork:** account switching on **Windows** (including ending Claude from the app or
+  with `--force` where Windows keeps it in the tray), and on Linux builds of Claude other than
+  Anthropic's package, wherever a `claude-desktop` launcher is installed. It is tested against
+  stand-in data and compiles on all three systems, but it has not yet been run against a real
+  Claude Desktop on Windows or on a community Linux build.
 - **New in this fork:** lost-chat rescue, Markdown/HTML export, token statistics and diagnostics,
   in the app (Settings › Tools) and on the command line; copying chats between accounts on the
   command line. The app's new screens have not yet been checked by eye on every system.
@@ -121,7 +125,7 @@ claude-companion retention      how long Claude Code keeps transcripts (--keep, 
 claude-companion accounts       your accounts, numbered, with their plan usage (--json)
 claude-companion switch [<who>] switch Claude to an account, or the next one (--force on Windows)
 claude-companion add            restart Claude signed out, to add an account (--force on Windows)
-claude-companion remove <who>   take an account off the list, forgetting its saved sign-in
+claude-companion remove <who>   take an account off the list, forgetting its saved sign-in (its sessions stay; --delete-sessions moves them to the trash)
 claude-companion alias <who> <name>, disable <who>, enable <who>, move <who> <number>
 claude-companion reset [<who> <day> <time>]  when an account's weekly limit renews (--clear); the account list then counts down to it
 claude-companion chats list     every chat of every account (--account, --json)

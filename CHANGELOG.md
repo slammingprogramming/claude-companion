@@ -3,9 +3,59 @@
 What changed in each version of Claude Companion. The app shows these notes after it updates, and
 under Settings › Updates.
 
-Versions up to 0.1.14 are the history of [cc-same](https://github.com/songkeys/cc-same) by
+Versions up to 0.1.16 are the history of [cc-same](https://github.com/songkeys/cc-same) by
 Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0.1.12 and merged
-0.1.13 and 0.1.14 afterwards.
+0.1.13 to 0.1.16 afterwards.
+
+## Unreleased
+
+Brings in cc-same 0.1.15 and 0.1.16.
+
+### Added
+
+- **Account switching on Linux with Anthropic's Claude Desktop** (from cc-same 0.1.15). The window,
+  the tray menu and `claude-companion switch` switch accounts there as they do on a Mac. Claude for
+  Linux does not ask before it quits, so finish what it is working on first. Builds of Claude from
+  other packagers are found by their `claude-desktop` launcher; that part is untested on a real one.
+
+### Changed
+
+- **Organizations of one login stay in step while Claude is open** (from cc-same 0.1.16). Claude
+  shows one organization at a time. Before, every organization of the login counted as open and was
+  caught up only once you switched accounts or quit Claude; now only the one Claude shows waits.
+- **Removing an account leaves its sessions alone unless you ask.** The question has a box, *Also
+  remove all of its sessions*, and it starts unticked: only the sign-in kept for the account is
+  forgotten. Ticked, the sessions go to the trash for 30 days, the other accounts keep their copies,
+  and you see how many sessions only this account has. On the command line `remove` does the same
+  with `--delete-sessions`. cc-same 0.1.16 does it the other way round (sessions removed unless you
+  say not to); here nothing is deleted without being asked. An account that Claude was never seen
+  signed in to has only its sessions, so removing it removes them.
+
+### Fixed
+
+- **The background agent used the CPU with nothing to do** (from cc-same 0.1.15). It read the time of
+  every session file every 2 seconds. It now goes by the times of the folders and looks less often
+  while Claude is closed; the app looks less often while only its tray icon is there.
+- **Windows: it went by an old Claude log.** Claude now writes its log to `%LOCALAPPDATA%\Claude\logs`
+  and leaves the earlier one in its data folder; the newest log counts now.
+- **Windows: background sync set up from inside Claude was gone after a restart.** What a Claude Code
+  session in Claude Desktop sets to start at login stays inside Claude's own app package. `install`
+  and `uninstall` now stop there and say where to run them instead.
+- **Windows: a script that ran `install` could wait forever** for the background agent, which held on
+  to the pipe the script reads from.
+- **A state file that could not be read was replaced with an empty one.** It is left alone now,
+  nothing is written, and the file is named.
+- **A crash in the middle of an account switch could lose a sign-in.** Each step is noted before it
+  is made, so an interrupted switch can be undone.
+- **Switching accounts stopped Claude in the middle of its work.** Claude is now asked to quit the way
+  the Dock does, so with work in progress it asks first and can finish before the switch.
+- **Scheduled tasks could disappear from every account.** An account whose session folder had been
+  deleted began with an empty task list when Claude signed in to it again, and that was taken for
+  deleted tasks. Such an account starts over now, like a new one.
+- **The last account showed as open while Claude waited for a sign-in.** It now has its Switch
+  button.
+- **The agent's usage-history thread now stops with the agent**, at once, instead of after up to
+  five minutes.
 
 ## 0.3.1 - 2026-12-19
 
@@ -249,6 +299,61 @@ version.
 - **New license: AGPL-3.0-or-later.** The inherited code stays available under its original MIT
   terms upstream; its notices are kept in `LICENSES/`, and `NOTICE.md` credits every project this
   one builds on.
+
+## 0.1.16 - 2026-12-23
+
+### Changed
+
+- **Organizations of one login stay in step while Claude is open.** Claude shows one organization at
+  a time, but CC Same took every organization of the login for open, and caught them up only once you
+  switched accounts or quit Claude. Now only the one Claude shows waits.
+- **Removing an account can remove its sessions, too.** The question before it has a box for that,
+  ticked at first. The sessions go to CC Same's trash for 30 days, the other accounts keep their
+  copies, and you see how many sessions only this account has. Untick it to only forget the
+  sign-in. Accounts that Claude was never seen signed in to can be removed as well. On the command
+  line: `cc-same remove`, with `--keep-sessions` to leave them.
+
+### Fixed
+
+- **Scheduled tasks could disappear from every account.** When an account's session folder had been
+  deleted and Claude signed in to it again, it began with an empty task list, and CC Same took that
+  for deleted tasks. Such an account starts over now, like a new one.
+- **The last account showed as open while Claude waited for a sign-in.** After Sign In to Another
+  Account…, its row still said "Open in Claude". Now it has its Switch button.
+
+## 0.1.15 - 2026-12-23
+
+### Added
+
+- **Account switching on Linux.** With Anthropic's Claude Desktop for Linux, the window, the tray
+  menu and `cc-same switch` now switch accounts as they do on a Mac. Claude for Linux doesn't ask
+  before it quits, so finish what it is working on first.
+
+### Fixed
+
+- **The background agent used the CPU with nothing to do.** It read the time of every session file
+  every 2 seconds and compared all of them once a minute: up to 6% of a core on a Mac and 28% on a
+  Windows PC, more with more sessions. It now goes by the times of the folders, and looks less often
+  while Claude is closed: under 1% in the same tests. The app looks less often, too, while only its
+  tray icon is there.
+- **Windows: CC Same went by an old Claude log.** Claude now writes its log to
+  `%LOCALAPPDATA%\Claude\logs` and leaves the earlier one in its data folder. CC Same still read
+  that one, so it could take an account from months ago for the one Claude has open, and leave that
+  account's copies behind for as long as Claude ran. It goes by the newest log now.
+- **Windows: background sync set up from inside Claude was gone after a restart.** What a Claude
+  Code session in Claude Desktop sets to start at login stays inside Claude's own app package.
+  `cc-same install` said that background sync was on, and Windows never started it again. `install`
+  and `uninstall` now stop there and say where to run them instead.
+- **Windows: a script that ran `cc-same install` could wait forever.** The background agent held on
+  to the pipe the script reads the output from, for as long as it ran. It no longer gets that pipe.
+- **A state file that could not be read was replaced with an empty one.** CC Same then no longer
+  knew what it had synced. It leaves the file alone now, writes nothing, and names the file.
+- **A crash in the middle of an account switch could lose a sign-in.** Each step is now noted
+  before it is made, so an interrupted switch can be undone.
+- **Switching accounts stopped Claude in the middle of its work.** Since about November Claude no
+  longer asks when it is told to quit the way CC Same did. CC Same now asks it the way the Dock
+  does, so with work in progress Claude asks first again, and can finish before the switch.
+- **Security fixes** in the TLS library the app checks for updates with (rustls 0.23.46).
 
 ## 0.1.14 - 2026-11-23
 

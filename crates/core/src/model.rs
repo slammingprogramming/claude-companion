@@ -84,7 +84,7 @@ impl fmt::Display for Surface {
 }
 
 /// One `<surface>/<account>/<org>` index folder.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Partition {
     pub surface: Surface,
     pub acct: String,
@@ -127,13 +127,12 @@ impl Record {
     }
 }
 
-/// A `deleted_<id>` marker. Desktop writes one for the session id and one per transcript id.
+/// A `deleted_<id>` marker. Desktop writes one for the session id and one per transcript id. What
+/// it says is read only where it matters ([`crate::scan::read_tomb`]): they pile up over time,
+/// and nearly all are in every account already, their sessions long gone.
 #[derive(Clone, Debug)]
 pub struct Tomb {
-    pub id: String,
     pub path: PathBuf,
-    pub ts_ms: i128,
-    pub raw: Arc<Vec<u8>>,
     pub mtime_ns: i128,
 }
 
@@ -250,7 +249,7 @@ pub struct Plan {
     pub notes: Vec<String>,
     /// Changes waiting because Desktop has that index loaded, per partition key.
     pub deferred: BTreeMap<String, usize>,
-    /// surface -> collection file -> member key (or `__group__`) -> merged value.
+    /// surface -> collection file -> member key (or [`GROUP`](crate::config::GROUP)) -> merged value.
     pub bases: BTreeMap<Surface, BTreeMap<String, BTreeMap<String, Value>>>,
     pub members: BTreeMap<Surface, Vec<Partition>>,
     /// Sessions copied into an index Desktop has loaded (visible after a restart).
@@ -270,12 +269,13 @@ impl Plan {
 }
 
 /// What Claude Desktop is doing right now, as far as we can tell.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AppState {
     pub running: bool,
-    /// Accounts Desktop may have loaded (conservative: includes a just-left account).
+    /// Accounts Desktop may have loaded, in whichever organization (conservative: includes a
+    /// just-left account).
     pub accounts: BTreeSet<String>,
-    /// Exact (account, org) pairs from Desktop's log, when known.
+    /// Exact (account, org) pairs from Desktop's log, when known, with a just-left one.
     pub pairs: BTreeSet<(String, String)>,
     /// Running, but we cannot tell which account: treat every index as loaded.
     pub uncertain: bool,

@@ -11,13 +11,16 @@
 //! Claude last saw it ([`crate::usage`]). The switching itself is [`crate::logins`]'s.
 
 use crate::apply::Lock;
+use crate::config::State;
 use crate::ctx::Ctx;
+use crate::model::Surface;
 use crate::paths::Paths;
-use crate::{desktop, fsx, logins, scan, usage};
+use crate::{desktop, fsx, logins, scan, snapshot, usage};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// One account in the list.
@@ -251,6 +254,9 @@ impl std::error::Error for NotFound {}
 pub enum Refused {
     /// Claude is signed in to it, so it would join again right away.
     SignedIn,
+    /// Claude may have its sessions open: it was left moments ago, or there is no telling which
+    /// account is open.
+    InUse,
     /// No other account in the rotation has a sign-in kept.
     NoOther,
     /// Letters and digits of any script, `-`, `_` and `.`, at most [`ALIAS_MAX`] of them, not only
@@ -267,6 +273,9 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refused::SignedIn => f.write_str("Claude is signed in to that account; switch to another one first"),
+            Refused::InUse => f.write_str(
+                "Claude may still have that account's sessions open; quit Claude, or try again in a minute",
+            ),
             Refused::NoOther => {
                 f.write_str("no other account to switch to: sign in to one in Claude first (`claude-companion add`)")
             }
@@ -361,18 +370,43 @@ pub fn move_to(ctx: &Ctx, account: &str, number: u32) -> Result<Option<String>> 
     Ok(swapped)
 }
 
-/// Take an account off the list and forget the sign-in kept for it. Its sessions stay; it joins
-/// again the next time Claude is signed in to it.
-pub fn remove(ctx: &Ctx, account: &str) -> Result<()> {
+/// Take an account off the list and forget the sign-in kept for it. With `sessions`, the folder
+/// Claude keeps its sessions in goes to the trash as well (returned is where); the other accounts
+/// keep their copies. The account joins again the next time Claude is signed in to it.
+pub fn remove(ctx: &Ctx, account: &str, sessions: bool) -> Result<Option<PathBuf>> {
+    // Folders of this name are about to go.
+    anyhow::ensure!(crate::is_uuid(account), "not an account's ID: {account:?}");
     if desktop::last_known_account(ctx).as_deref() == Some(account) {
         return Err(Refused::SignedIn.into());
     }
+    let trashed = if sessions { trash_sessions(ctx, account)? } else { None };
     logins::forget(ctx, account)?;
     edit(&ctx.paths, |roster| {
         roster.slots.retain(|s| s.account != account);
         Ok(())
     })?;
-    Ok(())
+    Ok(trashed)
+}
+
+/// Move the folder Claude keeps `account`'s sessions in to the trash; where it is now, if there
+/// was one.
+fn trash_sessions(ctx: &Ctx, account: &str) -> Result<Option<PathBuf>> {
+    let _lock = Lock::acquire(ctx, Duration::from_secs(30))?;
+    State::load(&ctx.paths).ensure_readable(&ctx.paths)?;
+    let folder = ctx.paths.surface_root(Surface::Code).join(account);
+    if fs::symlink_metadata(&folder).is_err() {
+        return Ok(None);
+    }
+    let app = desktop::detect(ctx);
+    if scan::discover(ctx, Surface::Code).iter().any(|p| p.acct == account && app.loaded(p)) {
+        return Err(Refused::InUse.into());
+    }
+    let trash = ctx.paths.trash_dir().join(snapshot::stamp()).join(Surface::Code.as_str()).join(account);
+    let trash = fsx::unique_path(trash);
+    fsx::move_path(&folder, &trash).with_context(|| format!("moving {} to the trash", folder.display()))?;
+    // Loading the state forgets what was synced to a folder that is gone.
+    State::load(&ctx.paths).save(&ctx.paths)?;
+    Ok(Some(trash))
 }
 
 /// How to pick the account when none is named.
@@ -464,10 +498,10 @@ mod tests {
             paths.claude_json = tmp.path().join(".claude.json");
             paths.claude_settings = tmp.path().join(".claude/settings.json");
             paths.projects = vec![tmp.path().join(".claude/projects")];
-            paths.desktop_logs = tmp.path().join("Logs");
+            paths.desktop_logs = vec![tmp.path().join("Logs")];
             fs::create_dir_all(&paths.user_data).unwrap();
-            fs::create_dir_all(&paths.desktop_logs).unwrap();
-            let fake = FakeDesktop { running: Some(false), active: None };
+            fs::create_dir_all(&paths.desktop_logs[0]).unwrap();
+            let fake = FakeDesktop { running: Some(false), ..Default::default() };
             Mac { _tmp: tmp, ctx: Arc::new(Ctx::new(paths, Config::default(), fake, LogSink::Silent)) }
         }
 
@@ -536,7 +570,7 @@ mod tests {
         mac.signed_in(BOB);
         // Claude loaded Bob at 12:00:00; usage samples before that were Ada's.
         let line = "2026-09-30 12:00:00 [info] [LocalSessionManager] Initialization succeeded — accountId=";
-        fs::write(mac.ctx.paths.desktop_logs.join("main.log"), format!("{line}{BOB}, orgId={BOB_ORG}\n")).unwrap();
+        fs::write(mac.ctx.paths.desktop_logs[0].join("main.log"), format!("{line}{BOB}, orgId={BOB_ORG}\n")).unwrap();
         let loaded = desktop::last_init(&mac.ctx).unwrap().at.unwrap();
         let history = serde_json::json!({ "version": 2, "samples": [
             { "t": (loaded - 600.0) * 1000.0, "org": ADA_ORG, "u": { "fh": 90, "sd": 40 } },
@@ -616,11 +650,45 @@ mod tests {
         mac.signed_in(ADA);
         mac.kept(BOB, "bob@example.com");
         observe(&mac.ctx);
-        let refused = remove(&mac.ctx, ADA).unwrap_err();
+        let refused = remove(&mac.ctx, ADA, true).unwrap_err();
         assert_eq!(refused.downcast_ref::<Refused>(), Some(&Refused::SignedIn));
-        remove(&mac.ctx, BOB).unwrap();
+        remove(&mac.ctx, BOB, true).unwrap();
         assert!(logins::list(&mac.ctx).saved.is_empty());
         assert_eq!(observe(&mac.ctx).slots.iter().map(|s| s.account.as_str()).collect::<Vec<_>>(), [ADA]);
+    }
+
+    /// An account's sessions go to the trash with it, unless asked to stay or Claude may have them
+    /// open.
+    #[test]
+    fn removing_an_account_takes_its_sessions_along() {
+        let mac = Mac::new();
+        mac.signed_in(ADA);
+        let sessions = mac.ctx.paths.surface_root(Surface::Code);
+        for (account, org) in [(ADA, ADA_ORG), (BOB, BOB_ORG)] {
+            fs::create_dir_all(sessions.join(account).join(org)).unwrap();
+            fs::write(sessions.join(account).join(org).join("local_chat.json"), account).unwrap();
+        }
+        mac.kept(BOB, "bob@example.com");
+        assert_eq!(remove(&mac.ctx, BOB, false).unwrap(), None);
+        assert!(logins::list(&mac.ctx).saved.is_empty() && sessions.join(BOB).is_dir());
+
+        // Claude was switched away from Bob moments ago, and may still save his sessions.
+        mac.kept(BOB, "bob@example.com");
+        let just_left =
+            FakeDesktop { running: Some(true), active: Some(vec![format!("{BOB}/{BOB_ORG}")]), ..Default::default() };
+        let running = Ctx::new(mac.ctx.paths.clone(), Config::default(), just_left, LogSink::Silent);
+        let refused = remove(&running, BOB, true).unwrap_err();
+        assert_eq!(refused.downcast_ref::<Refused>(), Some(&Refused::InUse));
+        assert!(logins::list(&mac.ctx).saved(BOB).is_some() && sessions.join(BOB).is_dir());
+
+        let trashed = remove(&mac.ctx, BOB, true).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(trashed.join(BOB_ORG).join("local_chat.json")).unwrap(), BOB);
+        assert!(trashed.starts_with(mac.ctx.paths.trash_dir()) && !sessions.join(BOB).exists());
+        assert!(sessions.join(ADA).join(ADA_ORG).join("local_chat.json").is_file());
+        assert!(logins::list(&mac.ctx).saved.is_empty());
+        // Only ever an account's folder.
+        assert!(remove(&mac.ctx, "", true).is_err() && remove(&mac.ctx, "..", true).is_err());
+        assert!(sessions.join(ADA).is_dir());
     }
 
     #[test]

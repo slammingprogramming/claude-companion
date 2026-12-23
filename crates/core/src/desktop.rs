@@ -9,7 +9,9 @@
 //! * `main.log`: `[LocalSessionManager] Initialization succeeded — accountId=…, orgId=…`
 //! * `config.json`: `lastKnownAccountUuid`
 //!
-//! When Desktop runs but neither signal is readable, every index counts as loaded.
+//! When Desktop runs but neither signal is readable, every index counts as loaded. The log names the
+//! organization that is open, so with a line from this run of Desktop the other organizations of the
+//! same account are free to be written. Without one, all of them count as loaded.
 //!
 //! What we tell people is open is narrower: the account Desktop signed in to last, with the
 //! organization from the log only when the newest line is about that account.
@@ -32,7 +34,7 @@ const INIT_MARKER: &str = "[LocalSessionManager] Initialization succeeded";
 const TAIL_BYTES: u64 = 12 * 1024 * 1024;
 
 pub fn detect(ctx: &Ctx) -> AppState {
-    let running = is_running(ctx);
+    let (running, since) = running(ctx);
     let mut accounts = BTreeSet::new();
     let mut pairs = BTreeSet::new();
     let mut sources = Vec::new();
@@ -63,35 +65,53 @@ pub fn detect(ctx: &Ctx) -> AppState {
     if let Some(init) = last_init(ctx) {
         init_marker = Some(init.marker);
         if ctx.fake.active.is_none() {
-            // The newest line can predate the last sign-in (it may sit in an older log file), so
-            // it only names the organization of the account signed in to.
+            // The newest line can predate the last sign-in (it may sit in an older log file) or a
+            // sign-out, so it only names the organization of the account signed in to.
             match &mut open {
                 Some((acct, org)) if *acct == init.acct => *org = Some(init.org.clone()),
-                Some(_) => {}
-                None => open = Some((init.acct.clone(), Some(init.org.clone()))),
+                _ => {}
             }
-            accounts.insert(init.acct.clone());
-            pairs.insert((init.acct, init.org));
-            sources.push("Desktop log");
+            // The log cuts its times to the second.
+            match since.zip(init.at).map(|(since, at)| at >= since.floor()) {
+                // This run of Desktop has that organization open, and no other of the account's.
+                Some(true) => {
+                    accounts.remove(&init.acct);
+                    pairs.insert((init.acct, init.org));
+                }
+                // An earlier run had, which says nothing about this one.
+                Some(false) => {}
+                None => {
+                    accounts.insert(init.acct.clone());
+                    pairs.insert((init.acct, init.org));
+                }
+            }
+            if !pairs.is_empty() {
+                sources.push("Desktop log");
+            }
         }
     }
     let (open_account, open_org) = match open.filter(|_| running) {
         Some((acct, org)) => (Some(acct), org),
         None => (None, None),
     };
-    // Keep a just-left account read-only for a moment: Desktop flushes it after switching.
-    let grace = Duration::from_secs_f64(ctx.config().switch_grace_seconds.max(0.0));
-    let mut recent = ctx.caches.recent_accounts.lock().unwrap();
+    // Keep what Desktop just left read-only for a moment: it flushes it after switching. What an
+    // earlier run of it had open is written by nobody any more.
+    let (now, grace) = (fsx::now_secs(), ctx.config().switch_grace_seconds);
+    let mut recent = ctx.caches.recently_open.lock().unwrap();
     if running {
-        for a in &accounts {
-            recent.insert(a.clone(), Instant::now());
-        }
+        recent.extend(accounts.iter().map(|a| ((a.clone(), None), now)));
+        recent.extend(pairs.iter().map(|(a, o)| ((a.clone(), Some(o.clone())), now)));
     }
-    recent.retain(|_, t| t.elapsed() <= grace);
-    accounts.extend(recent.keys().cloned());
+    recent.retain(|_, seen| (0.0..=grace).contains(&(now - *seen)) && since.is_none_or(|since| *seen >= since));
+    for (acct, org) in recent.keys().cloned() {
+        match org {
+            Some(org) => pairs.insert((acct, org)),
+            None => accounts.insert(acct),
+        };
+    }
     AppState {
         running,
-        uncertain: accounts.is_empty(),
+        uncertain: accounts.is_empty() && pairs.is_empty(),
         accounts,
         pairs,
         source: if sources.is_empty() { "unknown".into() } else { sources.join(" + ") },
@@ -102,11 +122,19 @@ pub fn detect(ctx: &Ctx) -> AppState {
 }
 
 pub fn is_running(ctx: &Ctx) -> bool {
-    if let Some(r) = ctx.fake.running {
-        return r;
+    running(ctx).0
+}
+
+/// Whether Desktop runs, and since when (in Unix seconds), if the system tells.
+fn running(ctx: &Ctx) -> (bool, Option<f64>) {
+    if let Some(running) = ctx.fake.running {
+        return (running, ctx.fake.since);
     }
-    // If the process table cannot be read, assume Desktop runs: the safe side.
-    process::desktop_running().unwrap_or(true)
+    match process::claude() {
+        Some(pids) => (!pids.is_empty(), pids.into_iter().filter_map(process::started).min_by(f64::total_cmp)),
+        // If the process table cannot be read, assume Desktop runs: the safe side.
+        None => (true, None),
+    }
 }
 
 /// Whose session a Claude process that cannot be inspected runs in.
@@ -265,16 +293,19 @@ pub fn quit(ctx: &Ctx, timeout: Duration, watch: &Watch) -> anyhow::Result<()> {
     if ctx.fake.running.is_some() {
         return Ok(());
     }
-    let mut log = QuitLog::start(&ctx.paths.desktop_logs.join("main.log"));
+    // The `main.log` Desktop writes to now.
+    let log = log_files(ctx).into_iter().find(|path| path.ends_with("main.log")).unwrap_or_default();
+    let mut log = QuitLog::start(&log);
     process::ask_to_quit();
     // Where no request can quit Claude, a forced quit need not wait for one to be ignored.
     let force = watch.force || watch.forced_now();
     let patience = if force && cfg!(windows) { timeout.min(FORCE_AFTER) } else { timeout };
-    let result = wait_for_quit(process::app_running, &mut log, (patience, CONFIRM_TIMEOUT), watch);
+    let result =
+        wait_for_quit(process::app_running, process::ask_to_quit, &mut log, (patience, CONFIRM_TIMEOUT), watch);
     let unanswered = result.as_ref().err().and_then(|e| e.downcast_ref::<NotReady>()) == Some(&NotReady::StillOpen);
     if force && unanswered {
         process::force_quit();
-        return wait_for_quit(process::app_running, &mut log, (FORCE_WAIT, FORCE_WAIT), &Watch::default());
+        return wait_for_quit(process::app_running, || (), &mut log, (FORCE_WAIT, FORCE_WAIT), &Watch::default());
     }
     result
 }
@@ -285,9 +316,10 @@ const FORCE_AFTER: Duration = Duration::from_secs(5);
 const FORCE_WAIT: Duration = Duration::from_secs(10);
 
 /// Wait while `running`, following the quit in `log`: `limits` is how long Claude may say nothing,
-/// then how long it may keep its question open.
+/// then how long it may keep its question open. `ask` asks it to quit once more.
 fn wait_for_quit(
     running: impl Fn() -> bool,
+    ask: impl Fn(),
     log: &mut QuitLog,
     limits: (Duration, Duration),
     watch: &Watch,
@@ -296,14 +328,14 @@ fn wait_for_quit(
     watch.tell(quitting);
     let mut deadline = Some(Instant::now() + limits.0);
     while running() {
-        if let Some(news) = log.read().filter(|n| *n != quitting) {
-            quitting = news;
-            deadline = match quitting {
-                Quitting::Asked => deadline,
-                Quitting::Confirming => Some(Instant::now() + limits.1),
-                Quitting::AfterWork => None,
-            };
-            watch.tell(quitting);
+        match log.read() {
+            Some(Quitting::Asked) => ask(),
+            Some(news) if news != quitting => {
+                quitting = news;
+                deadline = (quitting == Quitting::Confirming).then(|| Instant::now() + limits.1);
+                watch.tell(quitting);
+            }
+            _ => {}
         }
         if watch.stopped() {
             return Err(NotReady::Stopped.into());
@@ -354,7 +386,8 @@ impl QuitLog {
 }
 
 /// The latest word on a quit in some of Claude's log: its quit guard vetoing the quit to ask,
-/// then deferring it when the answer is to wait.
+/// then deferring it when the answer is to wait. `Asked` when Claude has to be asked once more:
+/// while an artifact installed as an app is open, the first quit only takes Claude out of sight.
 fn quit_news(text: &[u8]) -> Option<Quitting> {
     let has = |line: &[u8], needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
     text.split(|b| *b == b'\n').fold(None, |news, line| {
@@ -362,6 +395,8 @@ fn quit_news(text: &[u8]) -> Option<Quitting> {
             Some(Quitting::Confirming)
         } else if has(line, b"[updater-guard] restart deferred") {
             Some(Quitting::AfterWork)
+        } else if has(line, b"staying up out of sight instead of quitting") {
+            Some(Quitting::Asked)
         } else {
             news
         }
@@ -384,6 +419,11 @@ pub fn wait_for_update(ctx: &Ctx, timeout: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether Claude can be quit and started again on this system.
+pub fn can_restart() -> bool {
+    process::can_launch()
+}
+
 /// Start Claude.
 pub fn launch(ctx: &Ctx) -> anyhow::Result<()> {
     if ctx.fake.running.is_some() {
@@ -403,16 +443,16 @@ pub fn last_known_account(ctx: &Ctx) -> Option<String> {
 pub struct InitLine {
     pub acct: String,
     pub org: String,
-    /// `<log file name>@<byte offset>`: changes whenever Desktop loads a session list again.
+    /// `<log file>@<byte offset>`: changes whenever Desktop loads a session list again.
     pub marker: String,
     /// When Desktop wrote it (Unix seconds), when its timestamp can be read.
     pub at: Option<f64>,
 }
 
-pub fn last_init(ctx: &Ctx) -> Option<InitLine> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&ctx.paths.desktop_logs)
-        .ok()?
-        .flatten()
+/// Desktop's `main*.log` files, newest first.
+fn log_files(ctx: &Ctx) -> Vec<PathBuf> {
+    let entries = ctx.paths.desktop_logs.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten();
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
             n.starts_with("main") && n.ends_with(".log")
@@ -420,12 +460,17 @@ pub fn last_init(ctx: &Ctx) -> Option<InitLine> {
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.into_iter().map(|(_, path)| path).collect()
+}
+
+pub fn last_init(ctx: &Ctx) -> Option<InitLine> {
+    let files = log_files(ctx);
     let mut scans = ctx.caches.log_scan.lock().unwrap();
-    for (_, path) in files.into_iter().take(4) {
+    for path in files.into_iter().take(4) {
         let scan = scans.entry(path.clone()).or_default();
         if let Some((acct, org)) = scan_log(&path, scan) {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            return Some(InitLine { acct, org, marker: format!("{name}@{}", scan.found_at), at: scan.found_time });
+            let marker = format!("{}@{}", path.display(), scan.found_at);
+            return Some(InitLine { acct, org, marker, at: scan.found_time });
         }
     }
     None
@@ -452,15 +497,20 @@ fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
 
 /// Re-read only what was appended since the last call (with some overlap).
 fn scan_log(path: &Path, scan: &mut LogScan) -> Option<(String, String)> {
-    let len = fs::metadata(path).ok()?.len();
-    if len < scan.offset {
-        *scan = LogScan::default(); // rotated or truncated
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    // At about 10 MB `main.log` becomes `main1.log`, and so on: another file under each name,
+    // which can be longer than the last one. Their first lines have different times.
+    let mut head = Vec::new();
+    (&mut f).take(64).read_to_end(&mut head).ok()?;
+    if !head.starts_with(&scan.head) || len < scan.offset {
+        *scan = LogScan::default();
     }
+    scan.head = head;
     if scan.offset == 0 {
         scan.offset = len.saturating_sub(TAIL_BYTES);
     }
     let start = scan.offset.saturating_sub(512);
-    let mut f = fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
     f.take(len - start).read_to_end(&mut buf).ok()?;
@@ -468,9 +518,14 @@ fn scan_log(path: &Path, scan: &mut LogScan) -> Option<(String, String)> {
     for idx in find_all(&buf, needle) {
         let from = idx + needle.len();
         let tail = String::from_utf8_lossy(&buf[from..buf.len().min(from + 200)]);
+        let at = start + idx as u64;
+        // The overlap can start inside the time of the line found last, which would then be lost.
+        if scan.found.is_some() && at <= scan.found_at {
+            continue;
+        }
         if let (Some(acct), Some(org)) = (value_after(&tail, "accountId="), value_after(&tail, "orgId=")) {
             scan.found = Some((acct, org));
-            scan.found_at = start + idx as u64;
+            scan.found_at = at;
             let line = buf[..idx].iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
             scan.found_time = line_time(&buf[line..idx]);
         }
@@ -586,9 +641,19 @@ mod process {
         contains(path, SQUIRREL) && path.ends_with(b"/ShipIt")
     }
 
+    /// Claude's main process, without its helpers.
     #[cfg(target_os = "macos")]
-    pub fn desktop_running() -> Option<bool> {
-        pids(|p| p.ends_with(MAIN)).map(|found| !found.is_empty())
+    pub fn claude() -> Option<Vec<i32>> {
+        pids(|p| p.ends_with(MAIN))
+    }
+
+    /// When a process started, in Unix seconds.
+    #[cfg(target_os = "macos")]
+    pub fn started(pid: i32) -> Option<f64> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+        (read == size).then(|| info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)
     }
 
     /// Claude or any of its helpers.
@@ -602,13 +667,28 @@ mod process {
         pids(is_updater).is_some_and(|found| !found.is_empty())
     }
 
-    /// SIGTERM: Electron quits the way it does from the Dock or the menu, without the
-    /// "control Claude" permission prompt an Apple Event would bring.
+    /// The way the Dock's Quit does, so that Claude asks before it stops work in progress: on a
+    /// signal it no longer does. AppKit's request needs no "control Claude" permission, which an
+    /// Apple event of our own would.
     #[cfg(target_os = "macos")]
     pub fn ask_to_quit() {
-        for pid in pids(|p| p.ends_with(MAIN)).unwrap_or_default() {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
+        use std::process::{Command, Stdio};
+        const TERMINATE: &str = "ObjC.import('AppKit'); function run(pids) { pids.forEach(pid => \
+             $.NSRunningApplication.runningApplicationWithProcessIdentifier(+pid).terminate) }";
+        let claude = claude().unwrap_or_default();
+        // Should this fail, Claude stays open, and that is what whoever waits for it says.
+        let _ = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", TERMINATE])
+            .args(claude.iter().map(i32::to_string))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn can_launch() -> bool {
+        true
     }
 
     /// SIGKILL: only when asking did not work and the person chose to force it.
@@ -631,11 +711,158 @@ mod process {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn app_running() -> bool {
-        desktop_running().unwrap_or(true)
+    /// What starts Claude on Linux, as its menu entry does.
+    #[cfg(any(target_os = "linux", test))]
+    const COMMAND: &str = "claude-desktop";
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Role {
+        Main,
+        /// The network service that writes Claude's cookies is one of them.
+        Helper,
     }
 
+    /// What a process is to Claude, by its name and command line. The official package runs as
+    /// `claude-desktop`; community builds run as `Claude`, or as Electron with claude-desktop on its
+    /// command line. The helpers of an Electron that other apps use too name only the folder Claude
+    /// keeps its data in. Claude's crash reporter, which stays behind once Claude has quit, and
+    /// Claude Code (`claude`) are neither. A process that has ended, but that its parent has not
+    /// noted yet, has no command line left.
+    #[cfg(target_os = "linux")]
+    pub fn role(name: &str, command: impl FnOnce() -> Vec<u8>) -> Option<Role> {
+        let electron = name == "electron";
+        if !electron && name != "Claude" && !name.starts_with("claude-desktop") {
+            return None;
+        }
+        // NUL bytes end the arguments, but one that Chromium forked and renamed has spaces.
+        let command = String::from_utf8_lossy(&command()).replace('\0', " ");
+        let has_its_data = |arg: &str| arg.starts_with("user-data-dir=") && arg.trim_end().ends_with("/Claude");
+        let is_claude = !electron || command.contains("claude-desktop") || command.split(" --").any(has_its_data);
+        if command.is_empty() || !is_claude {
+            return None;
+        }
+        // Chromium starts each of its helpers with one.
+        Some(if command.contains(" --type=") { Role::Helper } else { Role::Main })
+    }
+
+    /// This user's processes that are Claude's; `None` when the table cannot be read.
+    #[cfg(target_os = "linux")]
+    fn pids(wanted: &[Role]) -> Option<Vec<i32>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let me = unsafe { libc::geteuid() };
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+            if !entry.metadata().is_ok_and(|md| md.uid() == me) {
+                continue;
+            }
+            let path = entry.path();
+            let name = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+            let command = || std::fs::read(path.join("cmdline")).unwrap_or_default();
+            if role(name.trim_end(), command).is_some_and(|role| wanted.contains(&role)) {
+                found.push(pid);
+            }
+        }
+        Some(found)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn claude() -> Option<Vec<i32>> {
+        pids(&[Role::Main])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn started(pid: i32) -> Option<f64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Counted after the name, the second field, which can have spaces and parentheses: the 22nd,
+        // in clock ticks since the system started.
+        let ticks: f64 = stat.rsplit(')').next()?.split_whitespace().nth(19)?.parse().ok()?;
+        let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+        let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        Some(crate::fsx::now_secs() - (up - ticks / per_second))
+    }
+
+    /// Claude or any of its helpers.
+    #[cfg(target_os = "linux")]
+    pub fn app_running() -> bool {
+        pids(&[Role::Main, Role::Helper]).is_none_or(|found| !found.is_empty())
+    }
+
+    /// SIGTERM to Claude itself, which then takes its helpers along.
+    #[cfg(target_os = "linux")]
+    pub fn ask_to_quit() {
+        for pid in claude().unwrap_or_default() {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+
+    /// What starts Claude: `claude-desktop` (Anthropic's package) on the PATH, or in the places
+    /// the community builds put theirs.
+    #[cfg(target_os = "linux")]
+    fn launcher() -> Option<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> =
+            std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        dirs.extend(["/usr/bin", "/usr/local/bin", "/opt/Claude"].map(std::path::PathBuf::from));
+        dirs.push(crate::paths::home().join(".local").join("bin"));
+        find_launcher(&dirs)
+    }
+
+    /// The first launcher in `dirs`, `claude-desktop` (Anthropic's package) before the name a
+    /// community build may use, wherever either is.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn find_launcher(dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+        [COMMAND, "claude-desktop-unofficial"]
+            .iter()
+            .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
+            .find(|p| p.is_file())
+    }
+
+    /// Whether Claude can be started.
+    #[cfg(target_os = "linux")]
+    pub fn can_launch() -> bool {
+        launcher().is_some()
+    }
+
+    /// Start Claude in a session of its own: it must not end with the terminal Claude Companion
+    /// runs in, nor get its Ctrl-C.
+    #[cfg(target_os = "linux")]
+    pub fn launch(_user_data: &std::path::Path) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        let exe =
+            launcher().context("could not find Claude Desktop to start (looked for claude-desktop on your PATH)")?;
+        let mut claude = Command::new(&exe);
+        claude.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let own_session = || match unsafe { libc::setsid() } {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        let mut claude =
+            unsafe { claude.pre_exec(own_session) }.spawn().with_context(|| format!("starting {}", exe.display()))?;
+        // Until its end is noted, a process that has ended stays in the table.
+        std::thread::spawn(move || claude.wait());
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn app_running() -> bool {
+        claude().is_none_or(|found| !found.is_empty())
+    }
+
+    /// On Windows Claude is started from the build whose data folder is in use (see [`launch`]).
+    #[cfg(windows)]
+    pub fn can_launch() -> bool {
+        true
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    pub fn can_launch() -> bool {
+        false
+    }
+
+    /// On Linux the system's package manager updates Claude.
     #[cfg(not(target_os = "macos"))]
     pub fn updating() -> bool {
         false
@@ -643,90 +870,18 @@ mod process {
 
     /// The processes of `procs` (pid, parent pid) whose parent is not one of them either: the
     /// app itself, as opposed to the helpers it started.
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(windows, test))]
     pub(super) fn main_ones<T: Copy + PartialEq>(procs: &[(T, T)]) -> Vec<T> {
         procs.iter().filter(|(_, parent)| !procs.iter().any(|(pid, _)| pid == parent)).map(|(pid, _)| *pid).collect()
     }
 
-    // ---------------------------------------------------------------------------------- Linux
-
-    /// Claude Desktop's processes as (pid, parent pid). Linux builds are unofficial (e.g.
-    /// claude-desktop-debian): an Electron process whose executable or command line names
-    /// claude-desktop. The Claude Code CLI ("claude") is deliberately not matched.
-    #[cfg(target_os = "linux")]
-    fn processes() -> Option<Vec<(i32, i32)>> {
-        let entries = std::fs::read_dir("/proc").ok()?;
-        let mut found = Vec::new();
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let Some(pid) = name.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit())) else { continue };
-            let Ok(num) = pid.parse::<i32>() else { continue };
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-            let comm = comm.trim();
-            let mut is_claude = comm == "claude-desktop" || comm == "Claude";
-            if !is_claude && (comm == "electron" || comm.starts_with("claude")) {
-                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                is_claude = String::from_utf8_lossy(&cmd).contains("claude-desktop");
-            }
-            if is_claude {
-                // /proc/<pid>/stat: `pid (comm) state ppid …`; comm may hold spaces and parentheses.
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-                let parent = stat
-                    .rfind(')')
-                    .and_then(|at| stat[at + 1..].split_whitespace().nth(1))
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(0);
-                found.push((num, parent));
-            }
-        }
-        Some(found)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn desktop_running() -> Option<bool> {
-        processes().map(|found| !found.is_empty())
-    }
-
-    /// SIGTERM to the app, as closing it from its menu would end: Electron quits cleanly.
-    #[cfg(target_os = "linux")]
-    pub fn ask_to_quit() {
-        for pid in main_ones(&processes().unwrap_or_default()) {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-    }
-
+    /// SIGKILL to Claude and every helper: only when asking did not work and the person chose to
+    /// force it.
     #[cfg(target_os = "linux")]
     pub fn force_quit() {
-        for (pid, _) in processes().unwrap_or_default() {
+        for pid in pids(&[Role::Main, Role::Helper]).unwrap_or_default() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-    }
-
-    /// Where to look for Claude's launcher: the unofficial packages install `claude-desktop`.
-    #[cfg(target_os = "linux")]
-    pub fn launch(_user_data: &std::path::Path) -> anyhow::Result<()> {
-        use anyhow::Context as _;
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Command, Stdio};
-
-        let mut dirs: Vec<std::path::PathBuf> =
-            std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        dirs.extend(["/usr/bin", "/usr/local/bin", "/opt/Claude"].map(std::path::PathBuf::from));
-        dirs.push(crate::paths::home().join(".local").join("bin"));
-        let exe = ["claude-desktop", "claude-desktop-unofficial"]
-            .iter()
-            .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
-            .find(|p| p.is_file())
-            .context("could not find Claude Desktop to start (looked for claude-desktop on your PATH)")?;
-        // Its own process group, so it outlives this program and its terminal.
-        Command::new(&exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("starting {}", exe.display()))?;
-        Ok(())
     }
 
     // -------------------------------------------------------------------------------- Windows
@@ -768,6 +923,12 @@ mod process {
     #[cfg(windows)]
     fn processes() -> Option<Vec<(u32, u32)>> {
         scan().map(|s| s.desktop)
+    }
+
+    /// Claude and its helpers, which are the same program.
+    #[cfg(windows)]
+    pub fn claude() -> Option<Vec<u32>> {
+        processes().map(|found| found.into_iter().map(|(pid, _)| pid).collect())
     }
 
     #[cfg(windows)]
@@ -843,10 +1004,26 @@ mod process {
     }
 
     #[cfg(windows)]
-    pub fn desktop_running() -> Option<bool> {
-        processes().map(|found| !found.is_empty())
+    pub fn started(pid: u32) -> Option<f64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [started, ended, kernel, user] = &mut times;
+        let read = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let read = GetProcessTimes(handle, started, ended, kernel, user) != 0;
+            CloseHandle(handle);
+            read
+        };
+        // Counted from 1601, in steps of 100 ns.
+        let steps = u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime);
+        read.then(|| steps as f64 / 1e7 - 11_644_473_600.0)
     }
 
+    #[cfg(windows)]
     /// Closing Claude's window leaves it running in the tray, and nothing from outside quits it
     /// the way the tray's Quit does: the person quits it there, or forces it (see [`force_quit`]).
     #[cfg(windows)]
@@ -946,16 +1123,21 @@ mod process {
     // ------------------------------------------------------------------------------- the rest
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    pub fn desktop_running() -> Option<bool> {
+    pub fn claude() -> Option<Vec<u32>> {
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    pub fn started(_: u32) -> Option<f64> {
         None
     }
 
     /// Elsewhere every Claude process the table shows is inspected already.
     #[cfg(not(windows))]
     pub fn desktop_blocker() -> Option<super::Blocker> {
-        match desktop_running() {
-            Some(true) => Some(super::Blocker::Claude),
-            Some(false) => None,
+        match claude() {
+            Some(found) if !found.is_empty() => Some(super::Blocker::Claude),
+            Some(_) => None,
             None => Some(super::Blocker::Unknown),
         }
     }
@@ -1034,7 +1216,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx_with = |running| {
             let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("state"));
-            Ctx::new(paths, Config::default(), FakeDesktop { running: Some(running), active: None }, LogSink::Silent)
+            Ctx::new(
+                paths,
+                Config::default(),
+                FakeDesktop { running: Some(running), ..Default::default() },
+                LogSink::Silent,
+            )
         };
         assert_eq!(blocker(&ctx_with(true)), Some(Blocker::Claude));
         assert!(may_be_running(&ctx_with(true)));
@@ -1074,6 +1261,8 @@ mod tests {
             b"2026-10-01 20:00:09 [info] [updater-guard] restart deferred; 2 local session(s) still running\n";
         assert_eq!(quit_news(waiting), Some(Quitting::AfterWork));
         assert_eq!(quit_news(b"2026-10-01 20:00:00 [info] willQuit: handler is ready for quit, so quitting\n"), None);
+        let hidden = b"2026-12-23 20:00:00 [info] beforeQuit: staying up out of sight instead of quitting\n";
+        assert_eq!(quit_news(hidden), Some(Quitting::Asked));
     }
 
     /// A stand-in for Claude while it quits: whether it runs, and its log.
@@ -1115,7 +1304,9 @@ mod tests {
             let watch = Watch { progress: Some(&tell), stop: Some(stop), ..Watch::default() };
             let running = self.running.clone();
             let limits = (Duration::from_millis(limits.0), Duration::from_millis(limits.1));
-            let result = wait_for_quit(|| running.load(Ordering::Relaxed), &mut log, limits, &watch)
+            // Asked once more, it does quit.
+            let ask = || self.running.store(false, Ordering::Relaxed);
+            let result = wait_for_quit(|| running.load(Ordering::Relaxed), ask, &mut log, limits, &watch)
                 .map_err(|e| *e.downcast_ref::<NotReady>().unwrap());
             (heard.into_inner().unwrap(), result)
         }
@@ -1162,6 +1353,15 @@ mod tests {
     }
 
     #[test]
+    fn claude_that_only_goes_out_of_sight_is_asked_once_more() {
+        let claude = Claude::new();
+        let log = claude.log();
+        claude.says("beforeQuit: staying up out of sight instead of quitting");
+        let (heard, result) = claude.wait(log, &AtomicBool::new(false), (5000, 5000));
+        assert_eq!((heard, result), (vec![Quitting::Asked], Ok(())));
+    }
+
+    #[test]
     fn claude_gets_a_limit_for_saying_nothing_and_for_asking() {
         let claude = Claude::new();
         let stop = AtomicBool::new(false);
@@ -1174,6 +1374,7 @@ mod tests {
         let running = claude.running.clone();
         let result = wait_for_quit(
             || running.load(Ordering::Relaxed),
+            || (),
             &mut log,
             (Duration::from_millis(100), Duration::from_millis(400)),
             &Watch::default(),
@@ -1223,5 +1424,150 @@ mod tests {
         let other =
             b"/Applications/GitHub Desktop.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt";
         assert!(!process::is_updater(other));
+    }
+
+    /// What /proc gives for the official package (19.56994.1) and for community builds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_and_its_helpers_are_told_from_what_can_outlive_them() {
+        use process::Role::{Helper, Main};
+        let role = |name: &str, command: &str| process::role(name, || command.replace(' ', "\0").into_bytes());
+        let claude = "/usr/lib/claude-desktop/claude-desktop";
+        assert_eq!(role("claude-desktop", claude), Some(Main));
+        assert_eq!(role("claude-desktop", &format!("{claude} claude://code/new")), Some(Main));
+        assert_eq!(role("claude-desktop", &format!("{claude} --type=zygote --no-zygote-sandbox")), Some(Helper));
+        let renamed = |name: &str, command: String| process::role(name, || command.into_bytes());
+        assert_eq!(renamed("claude-desktop", format!("{claude} --type=renderer --lang=en-US")), Some(Helper));
+        assert_eq!(role("claude-desktop", ""), None, "ended, not cleaned up yet");
+        assert_eq!(role("electron", "/usr/bin/electron /usr/lib/claude-desktop/app.asar"), Some(Main));
+        assert_eq!(role("electron", "/usr/bin/electron /usr/lib/other/app.asar"), None);
+        // An Electron that several apps share.
+        let helper = |of: &str| {
+            format!("/usr/lib/electron/electron --type=utility --user-data-dir=/home/a/.config/{of} --lang=C")
+        };
+        assert_eq!(role("electron", &helper("Claude")), Some(Helper));
+        assert_eq!(renamed("electron", helper("Claude")), Some(Helper));
+        assert_eq!(role("electron", &helper("Other")), None);
+        assert_eq!(role("chrome_crashpad", "/usr/lib/claude-desktop/chrome_crashpad_handler --no-rate-limit"), None);
+        assert_eq!(role("claude", "claude --plugin-dir /usr/lib/claude-desktop/resources"), None);
+    }
+
+    #[test]
+    fn the_launcher_is_found_by_name_before_by_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let dirs = vec![first.clone(), second.clone(), tmp.path().join("missing")];
+        assert_eq!(process::find_launcher(&dirs), None);
+        // A community build's name is found where it is.
+        fs::write(first.join("claude-desktop-unofficial"), "").unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(first.join("claude-desktop-unofficial")));
+        // Anthropic's own name wins, though its folder comes later.
+        fs::write(second.join("claude-desktop"), "").unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(second.join("claude-desktop")));
+        // A folder of that name is not a launcher.
+        fs::remove_file(second.join("claude-desktop")).unwrap();
+        fs::create_dir_all(second.join("claude-desktop")).unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(first.join("claude-desktop-unofficial")));
+    }
+
+    const ACCT: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const ORG_A: &str = "0a0a0a0a-0000-4000-8000-000000000001";
+    const ORG_B: &str = "0b0b0b0b-0000-4000-8000-000000000002";
+
+    /// An "Initialization succeeded" line about `ACCT` and `org`, as Desktop writes it.
+    fn init_line(org: &str) -> String {
+        format!("2026-08-18 17:26:17 [info] {INIT_MARKER} \u{2014} accountId={ACCT}, orgId={org}, existingSessions=0\n")
+    }
+
+    /// Log lines of no interest, `n` bytes or a little more.
+    fn noise(tag: &str, n: usize) -> String {
+        let line = format!("2026-08-18 17:26:18 [info] [process-memory] {tag} tree_rss_sum=2671MB\n");
+        line.repeat(n / line.len() + 1)
+    }
+
+    /// Write a log last changed `secs` after the epoch.
+    fn log_file(path: &Path, text: &str, secs: u64) {
+        fs::write(path, text).unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn the_system_tells_when_a_process_started() {
+        use std::process::{Command, Stdio};
+        // Either waits for its input.
+        let program = if cfg!(windows) { "cmd" } else { "cat" };
+        let before = fsx::now_secs();
+        let mut child = Command::new(program).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let after = fsx::now_secs();
+        let started = process::started(child.id() as _);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Linux counts in steps of 10 ms, and Windows keeps time in steps of 16.
+        assert!((before - 0.1..after + 0.1).contains(&started.unwrap()), "{started:?}, not in {before}..{after}");
+    }
+
+    /// A context reading Desktop's log from the folders `names` in `tmp`.
+    fn log_ctx<const N: usize>(tmp: &Path, names: [&str; N]) -> (Ctx, [PathBuf; N]) {
+        use crate::{Config, FakeDesktop, LogSink, Paths};
+        let dirs = names.map(|name| tmp.join(name));
+        dirs.iter().for_each(|dir| fs::create_dir_all(dir).unwrap());
+        let mut paths = Paths::new(tmp.join("data"), tmp.join("state"));
+        paths.desktop_logs = dirs.to_vec();
+        (Ctx::new(paths, Config::default(), FakeDesktop::default(), LogSink::Silent), dirs)
+    }
+
+    /// Where Desktop has moved its log, the `main.log` it left behind stands still for months.
+    #[test]
+    fn the_newest_log_of_all_folders_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, [old, new]) = log_ctx(tmp.path(), ["old", "new"]);
+        log_file(&old.join("main.log"), &init_line(ORG_A), 1_000);
+        let before = last_init(&ctx).unwrap();
+        assert_eq!(before.org, ORG_A);
+        log_file(&new.join("main.log"), &init_line(ORG_B), 2_000);
+        let after = last_init(&ctx).unwrap();
+        assert_eq!(after.org, ORG_B);
+        assert_ne!(before.marker, after.marker, "the same place in another main.log");
+        assert_eq!(log_files(&ctx), [new.join("main.log"), old.join("main.log")]);
+    }
+
+    /// The file called `main1.log` after a rotation is another one than before, and can be longer.
+    #[test]
+    fn a_rotated_log_is_read_afresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, [logs]) = log_ctx(tmp.path(), ["logs"]);
+        let (main, main1) = (logs.join("main.log"), logs.join("main1.log"));
+        log_file(&main1, &(init_line(ORG_A) + &noise("old", 2_000)), 1_000);
+        log_file(&main, &noise("new", 100), 2_000);
+        assert_eq!(last_init(&ctx).unwrap().org, ORG_A);
+        // Desktop loads organization B, writes on, and rotates its logs.
+        log_file(&main1, &(noise("new", 100) + &init_line(ORG_B) + &noise("more", 4_000)), 2_000);
+        log_file(&main, &noise("fresh", 50), 3_000);
+        assert_eq!(last_init(&ctx).unwrap().org, ORG_B);
+    }
+
+    /// A re-read starts 512 bytes before where the last one ended, which can be inside the time
+    /// stamp of the line found last time. That line keeps its time.
+    #[test]
+    fn a_line_found_again_in_the_overlap_keeps_its_time() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("main.log");
+        let head = noise("head", 1_100);
+        let line = init_line(ORG_A);
+        // Pad so that the next read starts 5 bytes into the line's time stamp.
+        let pad = "x".repeat(512 + 5 - line.len() - 1) + "\n";
+        fs::write(&path, format!("{head}{line}{pad}")).unwrap();
+        let mut scan = LogScan::default();
+        assert_eq!(scan_log(&path, &mut scan), Some((ACCT.into(), ORG_A.into())));
+        let (at, time) = (scan.found_at, scan.found_time);
+        assert!(time.is_some());
+        assert_eq!(scan.offset - 512, head.len() as u64 + 5, "the overlap starts in the time stamp");
+        write!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", noise("later", 10)).unwrap();
+        assert_eq!(scan_log(&path, &mut scan), Some((ACCT.into(), ORG_A.into())));
+        assert_eq!((scan.found_at, scan.found_time), (at, time));
     }
 }

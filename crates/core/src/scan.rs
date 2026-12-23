@@ -124,15 +124,16 @@ fn forget_missing(ctx: &Ctx, ps: &PartState) {
     });
 }
 
-fn load_tomb(path: &Path, id: &str, md: &fs::Metadata) -> Tomb {
-    let raw = fsx::read_limited(path, 64).unwrap_or_default();
+/// When the session was deleted, as the marker says (ms), and the marker's bytes.
+pub fn read_tomb(tomb: &Tomb) -> (i128, Vec<u8>) {
+    let raw = fsx::read_limited(&tomb.path, 64).unwrap_or_default();
     let text = String::from_utf8_lossy(&raw).trim().to_string();
     let ts_ms = match text.parse::<i128>() {
         Ok(ts) if !text.is_empty() && text.len() <= 16 && text.bytes().all(|b| b.is_ascii_digit()) => ts,
-        _ => fsx::mtime_ns(md).div_euclid(1_000_000),
+        _ => tomb.mtime_ns.div_euclid(1_000_000),
     };
     let raw = if raw.is_empty() { ts_ms.to_string().into_bytes() } else { raw };
-    Tomb { id: id.to_string(), path: path.to_path_buf(), ts_ms, raw: Arc::new(raw), mtime_ns: fsx::mtime_ns(md) }
+    (ts_ms, raw)
 }
 
 fn detect_indent(raw: &[u8]) -> Option<usize> {
@@ -193,7 +194,9 @@ fn read_partition(ctx: &Ctx, p: &Partition) -> PartState {
     let now = std::time::SystemTime::now();
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+        // The entry's own metadata: on Windows it comes with the listing, where asking for each
+        // path opens the file.
+        let Ok(md) = e.metadata() else { continue };
         if name.starts_with(fsx::TMP_PREFIX) {
             if md
                 .modified()
@@ -215,7 +218,7 @@ fn read_partition(ctx: &Ctx, p: &Partition) -> PartState {
         }
         if let Some(id) = name.strip_prefix("deleted_").filter(|i| is_marker_id(i)) {
             if md.is_file() {
-                ps.tombs.insert(id.to_string(), load_tomb(&e.path(), id, &md));
+                ps.tombs.insert(id.to_string(), Tomb { path: e.path(), mtime_ns: fsx::mtime_ns(&md) });
                 continue;
             }
         }
@@ -245,6 +248,26 @@ fn read_partition(ctx: &Ctx, p: &Partition) -> PartState {
 /// Session ids (`local_<uuid>` without the prefix) that have a readable record anywhere.
 pub fn union_of(states: &[PartState]) -> HashSet<String> {
     states.iter().flat_map(|s| s.records.iter().filter(|(_, r)| r.data.is_some()).map(|(u, _)| u.clone())).collect()
+}
+
+/// How many sessions each account has that no other account has a readable copy of.
+pub fn only_in(states: &[PartState]) -> BTreeMap<String, usize> {
+    // Each session's one account; none once a second one turns up.
+    let mut holders: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for s in states {
+        let acct = Some(s.part.acct.as_str());
+        for (uuid, _) in s.records.iter().filter(|(_, r)| r.data.is_some()) {
+            let holder = holders.entry(uuid).or_insert(acct);
+            if *holder != acct {
+                *holder = None;
+            }
+        }
+    }
+    let mut only = BTreeMap::new();
+    for acct in holders.into_values().flatten() {
+        *only.entry(acct.to_string()).or_default() += 1;
+    }
+    only
 }
 
 /// Ids of transcripts on disk (`<projects>/<project>/<id>.jsonl`). Cached for a minute.
@@ -340,8 +363,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let mut paths = Paths::new(tmp.path().join("Claude"), tmp.path().join("state"));
             paths.projects = vec![tmp.path().join("projects")];
-            paths.desktop_logs = tmp.path().join("logs");
-            let fake = FakeDesktop { running: Some(false), active: None };
+            paths.desktop_logs = vec![tmp.path().join("logs")];
+            let fake = FakeDesktop { running: Some(false), ..Default::default() };
             Desk { _tmp: tmp, ctx: Ctx::new(paths, Config::default(), fake, LogSink::Silent) }
         }
 
@@ -409,6 +432,21 @@ mod tests {
         fs::remove_dir_all(desk.folder(ADA)).unwrap();
         desk.scan();
         assert_eq!(desk.kept(), (vec![desk.folder(BOB)], 1));
+    }
+
+    #[test]
+    fn sessions_only_one_account_has_are_counted_once() {
+        let desk = Desk::new();
+        desk.save(ADA, CHAT, "chat", 0);
+        desk.save(BOB, CHAT, "chat", 0);
+        desk.save(BOB, NOTES, "notes", 0);
+        // Bob's list in Ada's organization has them as well: still nobody else's. Ada's copy is
+        // damaged, so it is no copy.
+        desk.save((BOB.0, ADA.1), NOTES, "notes", 0);
+        fs::write(desk.folder(ADA).join(format!("local_{NOTES}.json")), "{").unwrap();
+        let states: Vec<PartState> =
+            discover(&desk.ctx, Surface::Code).iter().map(|p| scan_partition(&desk.ctx, p)).collect();
+        assert_eq!(only_in(&states), BTreeMap::from([(BOB.0.to_string(), 1)]));
     }
 
     #[test]

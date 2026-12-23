@@ -290,7 +290,7 @@ mod tests {
         let ctx = Ctx::new(
             paths,
             crate::Config::default(),
-            crate::FakeDesktop { running: Some(false), active: None },
+            crate::FakeDesktop { running: Some(false), ..Default::default() },
             crate::LogSink::Silent,
         );
         Env { _tmp: tmp, ctx }
