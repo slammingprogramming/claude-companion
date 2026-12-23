@@ -431,7 +431,11 @@ mod tests {
             let ctx = Ctx::new(
                 paths,
                 Config::default(),
-                FakeDesktop { running: Some(running), active: running.then(|| vec![A.0.to_string()]), ..Default::default() },
+                FakeDesktop {
+                    running: Some(running),
+                    active: running.then(|| vec![A.0.to_string()]),
+                    ..Default::default()
+                },
                 LogSink::Silent,
             );
             Env { _tmp: tmp, ctx, root }

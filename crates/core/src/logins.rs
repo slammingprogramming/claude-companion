@@ -1070,8 +1070,12 @@ mod tests {
         assert_eq!(fs::read_to_string(grace.join("Network/Cookies")).unwrap(), format!("network cookies of {GRACE}"));
     }
 
+    /// macOS and Windows can always start Claude again; Linux only where a launcher is installed.
     #[test]
-    fn switching_is_available_on_every_supported_system() {
-        assert_eq!(supported(), cfg!(any(target_os = "macos", windows, target_os = "linux")));
+    fn switching_is_available_where_claude_can_be_started() {
+        assert_eq!(supported(), desktop::can_restart());
+        if cfg!(any(target_os = "macos", windows)) {
+            assert!(supported());
+        }
     }
 }

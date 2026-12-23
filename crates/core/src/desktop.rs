@@ -300,7 +300,8 @@ pub fn quit(ctx: &Ctx, timeout: Duration, watch: &Watch) -> anyhow::Result<()> {
     // Where no request can quit Claude, a forced quit need not wait for one to be ignored.
     let force = watch.force || watch.forced_now();
     let patience = if force && cfg!(windows) { timeout.min(FORCE_AFTER) } else { timeout };
-    let result = wait_for_quit(process::app_running, process::ask_to_quit, &mut log, (patience, CONFIRM_TIMEOUT), watch);
+    let result =
+        wait_for_quit(process::app_running, process::ask_to_quit, &mut log, (patience, CONFIRM_TIMEOUT), watch);
     let unanswered = result.as_ref().err().and_then(|e| e.downcast_ref::<NotReady>()) == Some(&NotReady::StillOpen);
     if force && unanswered {
         process::force_quit();
@@ -711,7 +712,7 @@ mod process {
     }
 
     /// What starts Claude on Linux, as its menu entry does.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     const COMMAND: &str = "claude-desktop";
 
     #[cfg(target_os = "linux")]
@@ -804,6 +805,13 @@ mod process {
             std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
         dirs.extend(["/usr/bin", "/usr/local/bin", "/opt/Claude"].map(std::path::PathBuf::from));
         dirs.push(crate::paths::home().join(".local").join("bin"));
+        find_launcher(&dirs)
+    }
+
+    /// The first launcher in `dirs`, `claude-desktop` (Anthropic's package) before the name a
+    /// community build may use, wherever either is.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn find_launcher(dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
         [COMMAND, "claude-desktop-unofficial"]
             .iter()
             .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
@@ -823,16 +831,16 @@ mod process {
         use anyhow::Context as _;
         use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
-        let exe = launcher().context("could not find Claude Desktop to start (looked for claude-desktop on your PATH)")?;
+        let exe =
+            launcher().context("could not find Claude Desktop to start (looked for claude-desktop on your PATH)")?;
         let mut claude = Command::new(&exe);
         claude.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let own_session = || match unsafe { libc::setsid() } {
             -1 => Err(std::io::Error::last_os_error()),
             _ => Ok(()),
         };
-        let mut claude = unsafe { claude.pre_exec(own_session) }
-            .spawn()
-            .with_context(|| format!("starting {}", exe.display()))?;
+        let mut claude =
+            unsafe { claude.pre_exec(own_session) }.spawn().with_context(|| format!("starting {}", exe.display()))?;
         // Until its end is noted, a process that has ended stays in the table.
         std::thread::spawn(move || claude.wait());
         Ok(())
@@ -1208,7 +1216,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ctx_with = |running| {
             let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("state"));
-            Ctx::new(paths, Config::default(), FakeDesktop { running: Some(running), ..Default::default() }, LogSink::Silent)
+            Ctx::new(
+                paths,
+                Config::default(),
+                FakeDesktop { running: Some(running), ..Default::default() },
+                LogSink::Silent,
+            )
         };
         assert_eq!(blocker(&ctx_with(true)), Some(Blocker::Claude));
         assert!(may_be_running(&ctx_with(true)));
@@ -1437,6 +1450,26 @@ mod tests {
         assert_eq!(role("electron", &helper("Other")), None);
         assert_eq!(role("chrome_crashpad", "/usr/lib/claude-desktop/chrome_crashpad_handler --no-rate-limit"), None);
         assert_eq!(role("claude", "claude --plugin-dir /usr/lib/claude-desktop/resources"), None);
+    }
+
+    #[test]
+    fn the_launcher_is_found_by_name_before_by_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let dirs = vec![first.clone(), second.clone(), tmp.path().join("missing")];
+        assert_eq!(process::find_launcher(&dirs), None);
+        // A community build's name is found where it is.
+        fs::write(first.join("claude-desktop-unofficial"), "").unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(first.join("claude-desktop-unofficial")));
+        // Anthropic's own name wins, though its folder comes later.
+        fs::write(second.join("claude-desktop"), "").unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(second.join("claude-desktop")));
+        // A folder of that name is not a launcher.
+        fs::remove_file(second.join("claude-desktop")).unwrap();
+        fs::create_dir_all(second.join("claude-desktop")).unwrap();
+        assert_eq!(process::find_launcher(&dirs), Some(first.join("claude-desktop-unofficial")));
     }
 
     const ACCT: &str = "aaaaaaaa-0000-4000-8000-000000000001";
