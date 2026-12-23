@@ -7,7 +7,7 @@ Versions up to 0.1.16 are the history of [cc-same](https://github.com/songkeys/c
 Songkeys, kept as written (so they say "CC Same"); Claude Companion forks from 0.1.12 and merged
 0.1.13 to 0.1.16 afterwards.
 
-## Unreleased
+## 0.4.0 - 2026-12-23
 
 Brings in cc-same 0.1.15 and 0.1.16.
 
