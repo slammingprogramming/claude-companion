@@ -79,8 +79,39 @@ impl Heartbeat {
     }
 }
 
+/// Whether this program runs inside a Windows app package, such as Claude Desktop's, which is where
+/// a Claude Code session runs what it starts. The `Run` value and the new folders in AppData made
+/// there are the package's own: Windows does not see them at login. Where such a folder really is
+/// tells. `false` where that cannot be told.
+#[cfg(windows)]
+fn inside_package() -> bool {
+    let (Some(roaming), Some(local)) = (dirs::config_dir(), dirs::data_local_dir()) else { return false };
+    let probe = roaming.join(format!("{}{}", fsx::TMP_PREFIX, std::process::id()));
+    // If the folder cannot be made there is nothing to tell by.
+    if fs::create_dir_all(&probe).is_err() {
+        return false;
+    }
+    let real = fs::canonicalize(&probe);
+    let _ = fs::remove_dir(&probe);
+    let packages = fs::canonicalize(local.join("Packages"));
+    matches!((real, packages), (Ok(real), Ok(packages)) if real.starts_with(&packages))
+}
+
+/// Fails inside a Windows app package (see [`inside_package`]).
+pub fn ensure_outside_packages() -> Result<()> {
+    #[cfg(windows)]
+    if inside_package() {
+        anyhow::bail!(
+            "background sync can't be turned on or off from inside Claude: Windows keeps changes made there to \
+             Claude itself. Use a terminal you open yourself, or Claude Companion opened from the Start menu"
+        );
+    }
+    Ok(())
+}
+
 /// Copy `exe` into `<state>/bin` and register it to run `watch` at login, starting it now.
 pub fn install(ctx: &Ctx, exe: &Path, name: &str) -> Result<PathBuf> {
+    ensure_outside_packages()?;
     let bin = ctx.paths.bin_dir();
     fsx::create_private_dir_all(&bin)?;
     let installed = bin.join(name);
@@ -160,6 +191,7 @@ fn clear_download_mark(path: &Path) {
 fn clear_download_mark(_path: &Path) {}
 
 pub fn uninstall(ctx: &Ctx) -> Result<()> {
+    ensure_outside_packages()?;
     platform::unregister(ctx)?;
     stop_heartbeat_agent(ctx);
     Ok(())
@@ -390,7 +422,10 @@ mod platform {
 mod platform {
     use super::*;
     use anyhow::bail;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
 
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -421,6 +456,17 @@ mod platform {
             bail!("reg add failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         // Start it now as well; the Run value covers the next login.
+        start(program)
+    }
+
+    /// Start `program` without a hold on our input and output. A new process gets every handle of
+    /// ours that can be inherited, whatever its own output is set to: a script that reads our
+    /// output through a pipe would then wait for its end for as long as the agent runs.
+    pub fn start(program: &[String]) -> Result<()> {
+        let ours = [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()];
+        for handle in ours {
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
         Command::new(&program[0])
             .args(&program[1..])
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
@@ -631,6 +677,34 @@ mod tests {
         assert_eq!(program.last().map(String::as_str), Some("watch"));
         assert!(program.windows(2).any(|w| w[0] == "--state-dir" && Path::new(&w[1]) == paths.state_dir));
         assert!(program.windows(2).any(|w| w[0] == "--user-data" && Path::new(&w[1]) == paths.user_data));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_normally_is_outside_packages() {
+        // Not where this test is run from inside Claude Desktop, as a Claude Code session does.
+        if super::inside_package() {
+            return;
+        }
+        super::ensure_outside_packages().unwrap();
+    }
+
+    /// Runs itself again as the program that starts an agent, and reads its output like a script.
+    #[cfg(windows)]
+    #[test]
+    fn whoever_reads_our_output_does_not_wait_for_the_agent() {
+        const STARTS_AGENT: &str = "CLAUDE_COMPANION_TEST_STARTS_AGENT";
+        if std::env::var_os(STARTS_AGENT).is_some() {
+            return super::platform::start(&["ping", "-n", "20", "127.0.0.1"].map(String::from)).unwrap();
+        }
+        let begun = std::time::Instant::now();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "service::tests::whoever_reads_our_output_does_not_wait_for_the_agent"])
+            .env(STARTS_AGENT, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10), "the output ended only with the agent");
     }
 
     #[cfg(target_os = "macos")]

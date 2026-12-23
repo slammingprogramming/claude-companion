@@ -2262,7 +2262,7 @@ mod tests {
         let running = Ctx::new(
             ctx.paths.clone(),
             Config::default(),
-            FakeDesktop { running: Some(true), active: None },
+            FakeDesktop { running: Some(true), ..Default::default() },
             LogSink::Silent,
         );
         let err = restore_backup(&running, name).unwrap_err();
@@ -2497,12 +2497,12 @@ mod tests {
             fs::create_dir_all(root.join("claude-code-sessions").join(scope)).unwrap();
         }
         let mut paths = Paths::new(root.to_path_buf(), root.join("companion-state"));
-        paths.desktop_logs = root.join("logs");
+        paths.desktop_logs = vec![root.join("logs")];
         paths.projects = vec![root.join("projects")];
         paths.claude_settings = root.join("claude-settings.json");
         paths.managed_settings = root.join("managed-settings");
         paths.claude_json = root.join("claude.json");
-        let fake = FakeDesktop { running: Some(false), active: None };
+        let fake = FakeDesktop { running: Some(false), ..Default::default() };
         let ctx = Ctx::new(paths, Config::default(), fake, LogSink::Silent);
         assert_eq!(scopes_of(&ctx), [A, B]);
         (fx, ctx)
@@ -2534,7 +2534,7 @@ mod tests {
     fn nothing_happens_while_claude_runs() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::new(root.path().join("data"), root.path().join("state"));
-        let fake = FakeDesktop { running: Some(true), active: None };
+        let fake = FakeDesktop { running: Some(true), ..Default::default() };
         let ctx = Ctx::new(paths, Config::default(), fake, LogSink::Silent);
         let r = sync(&ctx, false).unwrap();
         assert_eq!(r.status, Status::Deferred);

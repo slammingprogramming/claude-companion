@@ -20,6 +20,7 @@ use claude_companion_core::snapshot::Manifest;
 use gpui_kit::base::{Easing, Transition, transition};
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -45,6 +46,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 actions!(claude_companion, [Refresh, SyncNow, OpenSettings]);
+
+/// On Linux, Claude can only be asked to quit with a signal, and then it doesn't ask first whether
+/// to stop its work in progress. On Windows nothing asks it at all: it is quit from its tray icon
+/// or, when asked to, ended.
+const QUITS_WITHOUT_ASKING: bool = cfg!(any(target_os = "linux", windows));
 
 pub struct UniApp {
     store: Entity<Store>,
@@ -226,10 +232,11 @@ impl UniApp {
     /// picked, when they did.
     pub fn confirm_sign_in(&mut self, expected: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let current = {
+        let (current, running) = {
             let store = store.read(cx);
-            let signed_in = store.overview.as_ref().and_then(|o| o.logins.signed_in.clone());
-            signed_in.map(|id| store.account_name(&id))
+            let overview = store.overview.as_ref();
+            let signed_in = overview.and_then(|o| o.logins.signed_in.clone());
+            (signed_in.map(|id| store.account_name(&id)), overview.is_some_and(|o| o.app.running))
         };
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let muted = cx.theme().muted_foreground;
@@ -240,6 +247,7 @@ impl UniApp {
             let description = v_flex()
                 .gap_2()
                 .child(body)
+                .when(running && QUITS_WITHOUT_ASKING, |el| el.child(t("switch.stops_work")))
                 .when_some(current.as_ref(), |el, name| el.child(tf("signin.keeps", &[("account", name)])))
                 .child(div().pt_1().text_size(rems(0.846)).text_color(muted).child(t("signin.tip")));
             let (store, expected) = (store.clone(), expected.clone());
@@ -283,6 +291,7 @@ impl UniApp {
             let description = v_flex()
                 .gap_2()
                 .child(tf(body, &[("account", &name)]))
+                .when(running && QUITS_WITHOUT_ASKING, |el| el.child(t("switch.stops_work")))
                 .when_some(current.as_ref(), |el, current| el.child(tf("signin.keeps", &[("account", current)])))
                 .when(saved.stale(), |el| {
                     el.child(div().pt_1().text_size(rems(0.846)).text_color(muted).child(t("account.stale")))
@@ -302,21 +311,59 @@ impl UniApp {
         });
     }
 
-    /// Ask, then take an account off the list (forgetting the sign-in kept for it).
-    pub fn confirm_remove(&mut self, account: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask, then remove an account: the sign-in kept for it and, if asked, its sessions. When it
+    /// has both, the sessions stay unless the box is ticked: nothing is deleted by default. An
+    /// account with no sign-in kept is only its sessions, so there removing them is all there is.
+    pub fn confirm_remove(&mut self, account: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (row, days) = {
+            let store = self.store.read(cx);
+            let Some(row) = store.accounts().into_iter().find(|a| a.id == account) else { return };
+            (row, store.ctx.config().trash_days)
+        };
+        let sign_in_kept = matches!(row.login, Login::Saved { .. });
+        let sessions = cx.new(|_| !sign_in_kept);
         let store = self.store.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (store, account) = (store.clone(), account.clone());
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+            let with_sessions = *sessions.read(cx);
+            // Where its sessions go, and how many of them nobody else has.
+            let trash = || {
+                v_flex().gap_1().child(tf("remove.sessions_trash", &[("days", &days)])).when(row.only_here > 0, |el| {
+                    el.child(div().text_color(danger).child(tn("remove.only_here", row.only_here, &[])))
+                })
+            };
+            let description = if sign_in_kept {
+                v_flex().child(t("remove.body"))
+            } else {
+                v_flex().gap_2().when(row.has_lists, |el| el.child(trash())).child(t("remove.again"))
+            };
+            let choice = (sign_in_kept && row.has_lists).then(|| {
+                let sessions = sessions.clone();
+                let note = if with_sessions { trash() } else { v_flex().child(t("remove.sessions_stay")) };
+                let checkbox = Checkbox::new("remove-sessions")
+                    .small()
+                    .label(t("remove.sessions"))
+                    .checked(with_sessions)
+                    .on_change(move |on, window, cx| {
+                        sessions.update(cx, |sessions, _| *sessions = *on);
+                        window.refresh();
+                    })
+                    .child(note.text_size(rems(0.846)).line_height(rems(1.2)).text_color(muted));
+                // The dialog clips its body: the box's focus ring needs room above and below.
+                div().pt_2().pb_1().child(checkbox)
+            });
+            let (store, account) = (store.clone(), row.id.clone());
             alert
-                .title(tf("remove.title", &[("account", &name)]))
-                .description(t("remove.body"))
+                .title(tf("remove.title", &[("account", &row.name)]))
+                .description(description)
+                .children(choice)
                 .confirm()
                 .ok_text(t("remove.ok"))
                 .cancel_text(t("dialog.cancel"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let account = account.clone();
-                    store.update(cx, |store, cx| store.remove_account(account, cx));
+                    store.update(cx, |store, cx| store.remove_account(account, with_sessions, cx));
                     true
                 })
         });
@@ -791,32 +838,39 @@ impl UniApp {
                                 ),
                         )
                         .children(action);
-                    // An account in the list can be named, sit out of "Next Account", or leave the list.
-                    let Some(_) = a.number else { return row.into_any_element() };
+                    // An account in the list can be named and sit out of "Next Account".
+                    let (listed, removable) = (a.number.is_some(), a.removable);
+                    if !listed && !removable {
+                        return row.into_any_element();
+                    }
                     let view = cx.entity().downgrade();
                     let store = self.store.clone();
-                    let (id, name, in_rotation) = (a.id.clone(), a.name.clone(), !a.sits_out);
-                    let removable = a.login != Login::SignedIn;
-                    row.context_menu(move |menu, _, _| {
-                        let (view, store, id, name) = (view.clone(), store.clone(), id.clone(), name.clone());
-                        let (naming, namer, toggle) = (id.clone(), view.clone(), id.clone());
-                        let menu = menu
-                            .item(PopupMenuItem::new(t("account.name")).on_click(move |_, window, cx| {
-                                let account = naming.clone();
-                                let _ = namer.update(cx, |this, cx| this.open_name(account, window, cx));
-                            }))
-                            .item(PopupMenuItem::new(t("account.rotation")).checked(in_rotation).on_click(
-                                move |_, _, cx| {
-                                    let account = toggle.clone();
-                                    store.update(cx, |store, cx| store.set_in_rotation(account, !in_rotation, cx));
-                                },
-                            ));
+                    let (id, in_rotation) = (a.id.clone(), !a.sits_out);
+                    row.context_menu(move |mut menu, _, _| {
+                        if listed {
+                            let (view, store, naming, toggle) = (view.clone(), store.clone(), id.clone(), id.clone());
+                            menu = menu
+                                .item(PopupMenuItem::new(t("account.name")).on_click(move |_, window, cx| {
+                                    let account = naming.clone();
+                                    let _ = view.update(cx, |this, cx| this.open_name(account, window, cx));
+                                }))
+                                .item(PopupMenuItem::new(t("account.rotation")).checked(in_rotation).on_click(
+                                    move |_, _, cx| {
+                                        let account = toggle.clone();
+                                        store.update(cx, |store, cx| store.set_in_rotation(account, !in_rotation, cx));
+                                    },
+                                ));
+                        }
                         if !removable {
                             return menu;
                         }
-                        menu.separator().item(PopupMenuItem::new(t("account.remove")).on_click(move |_, window, cx| {
-                            let (id, name) = (id.clone(), name.clone());
-                            let _ = view.update(cx, |this, cx| this.confirm_remove(id, name, window, cx));
+                        if listed {
+                            menu = menu.separator();
+                        }
+                        let (view, id) = (view.clone(), id.clone());
+                        menu.item(PopupMenuItem::new(t("account.remove")).on_click(move |_, window, cx| {
+                            let account = id.clone();
+                            let _ = view.update(cx, |this, cx| this.confirm_remove(account, window, cx));
                         }))
                     })
                     .into_any_element()

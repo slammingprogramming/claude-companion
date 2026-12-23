@@ -9,7 +9,7 @@ use claude_companion_core::apply::{apply_plan, run_sync};
 use claude_companion_core::plan::build_plan;
 use claude_companion_core::watch::{self, WatchOptions};
 use claude_companion_core::{
-    desktop, fsx, scan, snapshot, Config, Ctx, FakeDesktop, LogSink, Partition, Paths, Plan, State, Surface,
+    accounts, desktop, fsx, scan, snapshot, Config, Ctx, FakeDesktop, LogSink, Partition, Paths, Plan, State, Surface,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -69,7 +69,7 @@ impl Env {
 
     fn paths(&self) -> Paths {
         let mut p = Paths::new(self.user_data.clone(), self.state_dir.clone());
-        p.desktop_logs = self.logs.clone();
+        p.desktop_logs = vec![self.logs.clone()];
         p.projects = vec![self.projects.clone()];
         p.claude_settings = self.root.join("claude-settings.json");
         p.claude_json = self.root.join("claude.json");
@@ -80,7 +80,7 @@ impl Env {
     fn ctx_with(&self, running: bool, active: Option<Vec<String>>) -> Ctx {
         let paths = self.paths();
         let config = Config::load(&paths).unwrap();
-        Ctx::new(paths, config, FakeDesktop { running: Some(running), active }, LogSink::Silent)
+        Ctx::new(paths, config, FakeDesktop { running: Some(running), active, ..Default::default() }, LogSink::Silent)
     }
 
     fn ctx(&self) -> Ctx {
@@ -93,6 +93,11 @@ impl Env {
         d
     }
 
+    fn list(&self, p: (&str, &str)) -> Partition {
+        let (surface, path) = (Surface::Code, self.code(p));
+        Partition { surface, acct: p.0.into(), org: p.1.into(), path, is_link: false }
+    }
+
     fn record(&self, p: (&str, &str), u: &str, mtime_ms: i64, fields: Value) -> PathBuf {
         let mut data = json!({
             "sessionId": format!("local_{u}"), "cliSessionId": format!("cli-{}", &u[..8]),
@@ -103,9 +108,12 @@ impl Env {
         for (k, v) in fields.as_object().unwrap() {
             data[k] = v.clone();
         }
+        // The way Desktop saves: through a temporary file, renamed into place.
         let path = self.code(p).join(format!("local_{u}.json"));
-        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-        set_mtime(&path, mtime_ms);
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec(&data).unwrap()).unwrap();
+        set_mtime(&tmp, mtime_ms);
+        fs::rename(&tmp, &path).unwrap();
         path
     }
 
@@ -134,6 +142,7 @@ impl Env {
     fn sync_with(&self, ctx: &Ctx) -> claude_companion_core::apply::Outcome {
         let (_, out) = run_sync(ctx, "test").unwrap();
         assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(self.plan(ctx).is_empty(), "a sync leaves nothing for the next one");
         out
     }
 
@@ -557,6 +566,35 @@ fn collection_three_way_merge() {
     assert!(e.plan(&e.ctx()).is_empty());
 }
 
+/// An account whose folder went away, removed here or by hand, starts over when it comes back.
+/// Claude gives it an empty task list then, which deletes nothing anywhere.
+#[test]
+fn an_account_that_comes_back_starts_over() {
+    for by_hand in [false, true] {
+        let e = Env::new();
+        let x = uid();
+        e.record(A, &x, 100_000, json!({"title": "x"}));
+        e.tasks(A, &["t1", "t2"], 100_000);
+        e.tasks(B, &["t1"], 100_000);
+        e.code(C);
+        e.sync();
+        assert!(e.exists(B, &format!("local_{x}.json")));
+        if by_hand {
+            fs::remove_dir_all(e.code(B).parent().unwrap()).unwrap();
+            e.sync(); // the background agent notices
+        } else {
+            accounts::remove(&e.ctx(), B.0, true).unwrap();
+        }
+        assert_eq!(State::load(&e.paths()).known(Surface::Code), [key(A), key(C)]);
+        e.tasks(B, &[], 900_000);
+        e.sync();
+        for p in [A, B, C] {
+            assert_eq!(e.task_ids(p), ["t1", "t2"]);
+            assert_eq!(e.read(p, &x)["title"], "x");
+        }
+    }
+}
+
 #[test]
 fn collection_write_skipped_at_apply_keeps_the_old_base() {
     let e = Env::new();
@@ -613,6 +651,44 @@ fn restore_refuses_while_claude_runs() {
     e.sync();
     let base = State::load(&e.paths()).baseline.unwrap();
     assert!(snapshot::restore(&e.ctx_with(true, None), &base).is_err());
+}
+
+/// A `state.json` that cannot be read is never saved over: that would forget which indexes were
+/// synced before (so the one Claude has open would count as new and be added to), the collection
+/// bases, and which snapshot is the baseline. Nothing is synced until it can be read again.
+#[test]
+fn an_unreadable_state_is_never_saved_over() {
+    let e = Env::new();
+    e.record(A, &uid(), 100_000, json!({}));
+    e.code(B);
+    e.sync();
+    let saved = fs::read(e.paths().state_file()).unwrap();
+    let x = uid();
+    e.record(A, &x, 200_000, json!({}));
+    fs::write(e.paths().state_file(), "{ not json").unwrap();
+    let state = State::load(&e.paths());
+    assert!(state.unreadable.is_some() && state.known.is_empty());
+
+    // Claude has B open.
+    let ctx = e.ctx_with(true, Some(vec![key(B)]));
+    let err = run_sync(&ctx, "test").unwrap_err();
+    assert!(format!("{err:#}").contains("state.json cannot be read"), "{err:#}");
+    let mut state = State::load(&e.paths());
+    assert!(apply_plan(&ctx, e.plan(&ctx), &mut state, "test").is_err());
+    assert!(state.save(&e.paths()).is_err());
+    let base = snapshot::list(&e.ctx())[0].id.clone();
+    assert!(snapshot::restore(&e.ctx(), &base).is_err());
+    assert_eq!(fs::read_to_string(e.paths().state_file()).unwrap(), "{ not json", "left as it was");
+    assert!(!e.exists(B, &format!("local_{x}.json")));
+    assert_eq!(snapshot::list(&e.ctx()).len(), 1, "no snapshot taken either");
+
+    // Readable again: B is known, so it waits until Claude lets go of it.
+    fs::write(e.paths().state_file(), saved).unwrap();
+    let out = e.sync_with(&ctx);
+    assert!(out.deferred > 0, "{out:?}");
+    assert!(!e.exists(B, &format!("local_{x}.json")));
+    e.sync();
+    assert!(e.exists(B, &format!("local_{x}.json")));
 }
 
 // ---------------------------------------------------------------------------- Cowork
@@ -674,15 +750,9 @@ fn activate(e: &Env, p: (&str, &str)) {
 #[test]
 fn the_open_account_is_the_one_signed_in_to() {
     let e = Env::new();
-    let list = |p: (&str, &str)| Partition {
-        surface: Surface::Code,
-        acct: p.0.into(),
-        org: p.1.into(),
-        path: e.code(p),
-        is_link: false,
-    };
+    let list = |p| e.list(p);
     let running = |on: bool| {
-        Ctx::new(e.paths(), Config::default(), FakeDesktop { running: Some(on), active: None }, LogSink::Silent)
+        Ctx::new(e.paths(), Config::default(), FakeDesktop { running: Some(on), ..Default::default() }, LogSink::Silent)
     };
     activate(&e, A);
     let app = desktop::detect(&running(true));
@@ -695,9 +765,81 @@ fn the_open_account_is_the_one_signed_in_to() {
     assert_eq!((app.open_account.as_deref(), app.open_org.as_deref()), (Some(B.0), None));
     assert!(app.showing(&list(B)) && app.showing(&list((B.0, A.1))) && !app.showing(&list(A)));
     assert!(app.loaded(&list(A)) && app.loaded(&list(B)));
+    // Claude waits on its sign-in page, as after `claude-companion add`: nothing is open.
+    fs::write(e.user_data.join("config.json"), "{}").unwrap();
+    let app = desktop::detect(&running(true));
+    assert_eq!((&app.open_account, &app.open_org), (&None, &None));
+    assert!(app.loaded(&list(A)));
     // Closed: nothing is open.
+    activate(&e, A);
     let app = desktop::detect(&running(false));
     assert_eq!((app.open_account, app.open_org), (None, None));
+}
+
+/// One login in two organizations: Claude has only one of them open, and says which in a line it
+/// writes in every run.
+#[test]
+fn an_organization_that_is_not_open_is_kept_in_step() {
+    let e = Env::new();
+    let (work, home) = (A, (A.0, B.1));
+    let claude = |since| {
+        let fake = FakeDesktop { running: Some(true), since, ..Default::default() };
+        Ctx::new(e.paths(), Config::default(), fake, LogSink::Silent)
+    };
+    let loaded = |ctx: &Ctx| {
+        let app = desktop::detect(ctx);
+        [work, home, B].map(|p| app.loaded(&e.list(p)))
+    };
+    activate(&e, work);
+    let line = desktop::last_init(&claude(None)).unwrap().at.unwrap();
+    assert_eq!(loaded(&claude(None)), [true, true, false], "no telling when Claude started");
+    assert_eq!(loaded(&claude(Some(line + 1.0))), [true, true, false], "the line is from an earlier run");
+    let mut ctx = claude(Some(line + 0.9));
+    assert_eq!(loaded(&ctx), [true, false, false]);
+    let x = uid();
+    for (at, title) in [(100_000, "v1"), (200_000, "v2")] {
+        e.record(work, &x, at, json!({"title": title}));
+        e.sync_with(&ctx);
+        assert_eq!(e.read(home, &x)["title"], title);
+    }
+    // In the other organization now, Claude may still be saving the list it left.
+    activate(&e, home);
+    assert_eq!(loaded(&ctx), [true, true, false]);
+    // Started again, signed in to B, it saves neither.
+    activate(&e, B);
+    ctx.fake.since = Some(fsx::now_secs());
+    assert_eq!(loaded(&ctx), [false, false, true]);
+}
+
+/// Claude was closed when it was switched from B to A, and B was removed. When Claude opens, the
+/// newest line in its log is still about B: that does not bring B's folder back. Nor does it when
+/// Claude opens on its sign-in page.
+#[test]
+fn a_removed_account_is_not_brought_back_by_an_old_log_line() {
+    let e = Env::new();
+    e.record(A, &uid(), 100_000, json!({}));
+    e.code(B);
+    e.sync();
+    activate(&e, B);
+    fs::write(e.user_data.join("config.json"), json!({"lastKnownAccountUuid": A.0}).to_string()).unwrap();
+    accounts::remove(&e.ctx(), B.0, true).unwrap();
+    let sessions = e.user_data.join(Surface::Code.dir_name());
+    let opened = Ctx::new(
+        e.paths(),
+        Config::default(),
+        FakeDesktop { running: Some(true), ..Default::default() },
+        LogSink::Silent,
+    );
+    let create = || watch::ensure_active_partition(&opened, &desktop::detect(&opened), &State::load(&opened.paths));
+    create();
+    assert!(!sessions.join(B.0).exists());
+    fs::write(e.user_data.join("config.json"), "{}").unwrap();
+    create();
+    assert!(!sessions.join(B.0).exists());
+    // One that is signed in to gets its folder.
+    activate(&e, C);
+    create();
+    assert!(sessions.join(C.0).join(C.1).is_dir());
 }
 
 /// After days of running, the line about the account in use sits far back in `main.log`. It
@@ -720,11 +862,14 @@ fn a_line_far_back_in_the_log_still_counts() {
     let chatter = "2026-09-28 10:00:01 [info] [other] something else happened\n".repeat(100_000);
     log.write_all(chatter.as_bytes()).unwrap();
     assert!(fs::metadata(e.logs.join("main.log")).unwrap().len() > 5 * 1024 * 1024);
-    let ctx =
-        Ctx::new(e.paths(), Config::default(), FakeDesktop { running: Some(true), active: None }, LogSink::Silent);
+    let ctx = Ctx::new(
+        e.paths(),
+        Config::default(),
+        FakeDesktop { running: Some(true), ..Default::default() },
+        LogSink::Silent,
+    );
     let app = desktop::detect(&ctx);
     assert_eq!(app.pairs.iter().collect::<Vec<_>>(), [&(A.0.to_string(), A.1.to_string())]);
-    assert_eq!(app.open_account.as_deref(), Some(A.0));
 }
 
 /// Claude runs the whole time; the active account is read the real way, from its config.json
@@ -737,9 +882,15 @@ fn switching_accounts_while_claude_runs() {
     e.record(A, &x, 100_000, json!({"title": "v1"}));
     e.code(B);
     let paths = e.paths();
-    let config = Config { switch_grace_seconds: 0.0, notify: false, ..Config::default() };
-    let ctx =
-        Arc::new(Ctx::new(paths, config.clone(), FakeDesktop { running: Some(true), active: None }, LogSink::Silent));
+    // Long enough that the account left at step 2 is still read-only when the agent notices the
+    // changes there: they have to follow by themselves once the grace period is over.
+    let config = Config { switch_grace_seconds: 3.0, notify: false, ..Config::default() };
+    let ctx = Arc::new(Ctx::new(
+        paths,
+        config.clone(),
+        FakeDesktop { running: Some(true), ..Default::default() },
+        LogSink::Silent,
+    ));
     config.save(&ctx.paths).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let agent = {

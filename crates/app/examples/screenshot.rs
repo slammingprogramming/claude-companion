@@ -38,7 +38,10 @@ mod mac {
     use claude_companion_core::usage::Usage;
     use claude_companion_core::{Config, Ctx, FakeDesktop, LogSink, Paths, Surface, apply, fsx};
     use gpui_kit::base::Root;
-    use gpui_kit::{AppContext as _, Entity, HeadlessAppContext, px, size};
+    use gpui_kit::{
+        AppContext as _, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point,
+        px, size,
+    };
     use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
@@ -67,8 +70,10 @@ mod mac {
         ConfirmSwitch,
         /// Asked from the menu bar for the account with no sign-in kept yet.
         ConfirmSwitchUnsaved,
-        /// About to take Grace off the list.
-        ConfirmRemove,
+        /// About to remove an account.
+        ConfirmRemove(&'static str),
+        /// About to remove Grace's sign-in only: the box is unticked.
+        ConfirmRemoveSignIn,
         /// "Next Account" from the menu bar.
         ConfirmNext,
         /// Name… from an account's menu.
@@ -219,7 +224,19 @@ mod mac {
                 ..scene("zh-CN-switch-confirm-closed-dark", Dark, quit)
             },
             Scene { overlay: Overlay::ConfirmSwitchUnsaved, ..scene("switch-confirm-unsaved-light", Light, in_sync) },
-            Scene { overlay: Overlay::ConfirmRemove, ..scene("remove-confirm-light", Light, in_sync) },
+            Scene { overlay: Overlay::ConfirmRemove(GRACE.0), ..scene("remove-confirm-light", Light, in_sync) },
+            Scene {
+                language: "zh-CN",
+                overlay: Overlay::ConfirmRemove(GRACE.0),
+                ..scene("zh-CN-remove-confirm-dark", Dark, two_orgs)
+            },
+            Scene {
+                language: "zh-CN",
+                overlay: Overlay::ConfirmRemoveSignIn,
+                ..scene("zh-CN-remove-sign-in-light", Light, in_sync)
+            },
+            // Its sessions are all there is of it, and nobody else has them.
+            Scene { overlay: Overlay::ConfirmRemove(THIRD.0), ..scene("remove-excluded-light", Light, excluded) },
             Scene { overlay: Overlay::ConfirmNext, ..scene("next-confirm-dark", Dark, in_sync) },
             Scene { overlay: Overlay::Name(GRACE.0), ..scene("name-light", Light, in_sync) },
             Scene { language: "zh-CN", overlay: Overlay::Name(ADA.0), ..scene("zh-CN-name-dark", Dark, named) },
@@ -363,7 +380,8 @@ mod mac {
                 Overlay::SignIn => this.confirm_sign_in(Some("grace@hopper.work".into()), window, cx),
                 Overlay::ConfirmSwitch => this.confirm_switch(GRACE.0.into(), window, cx),
                 Overlay::ConfirmSwitchUnsaved => this.confirm_switch(THIRD.0.into(), window, cx),
-                Overlay::ConfirmRemove => this.confirm_remove(GRACE.0.into(), "grace@hopper.work".into(), window, cx),
+                Overlay::ConfirmRemove(account) => this.confirm_remove(account.into(), window, cx),
+                Overlay::ConfirmRemoveSignIn => this.confirm_remove(GRACE.0.into(), window, cx),
                 Overlay::ConfirmNext => this.confirm_next(window, cx),
                 Overlay::Name(account) => this.open_name(account.into(), window, cx),
                 Overlay::NameRefused => this.open_name(GRACE.0.into(), window, cx),
@@ -388,6 +406,16 @@ mod mac {
                     window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).expect("a key"), cx);
                 })?;
                 cx.run_until_parked();
+            }
+            settle(cx, window.into())?;
+        }
+        if let Overlay::ConfirmRemoveSignIn = overlay {
+            // Untick the box: a click on its label.
+            let (button, position, click_count) = (MouseButton::Left, point(px(120.), px(158.)), 1);
+            let press = MouseDownEvent { button, position, click_count, ..Default::default() };
+            let release = MouseUpEvent { button, position, click_count, ..Default::default() };
+            for event in [PlatformInput::MouseDown(press), PlatformInput::MouseUp(release)] {
+                cx.update_window(window.into(), |_, window, cx| window.dispatch_event(event, cx))?;
             }
             settle(cx, window.into())?;
         }
@@ -422,12 +450,12 @@ mod mac {
             let tmp = tempfile::tempdir()?;
             let root = tmp.path().to_path_buf();
             let mut paths = Paths::new(root.join("Claude"), root.join("state"));
-            paths.desktop_logs = root.join("logs");
+            paths.desktop_logs = vec![root.join("logs")];
             paths.projects = vec![root.join("projects")];
             paths.claude_settings = root.join("settings.json");
             paths.claude_json = root.join("claude.json");
             fs::create_dir_all(&paths.user_data)?;
-            fs::create_dir_all(&paths.desktop_logs)?;
+            fs::create_dir_all(&paths.desktop_logs[0])?;
             fs::create_dir_all(root.join("projects").join("-Users-ada-code-app"))?;
             fs::write(&paths.claude_settings, json!({"cleanupPeriodDays": 3650}).to_string())?;
             fs::write(
@@ -445,7 +473,7 @@ mod mac {
             let ctx = Arc::new(Ctx::new(
                 paths,
                 Config::default(),
-                FakeDesktop { running: Some(true), active: Some(vec![key(ADA)]) },
+                FakeDesktop { running: Some(true), active: Some(vec![key(ADA)]), ..Default::default() },
                 LogSink::Silent,
             ));
             Ok(Sample { _tmp: tmp, root, ctx })
@@ -485,7 +513,7 @@ mod mac {
             let quiet = Ctx::new(
                 self.ctx.paths.clone(),
                 self.ctx.config(),
-                FakeDesktop { running: Some(false), active: None },
+                FakeDesktop { running: Some(false), ..Default::default() },
                 LogSink::Silent,
             );
             apply::run_sync(&quiet, "manual").unwrap();
@@ -638,7 +666,7 @@ mod mac {
         for p in [ADA, GRACE] {
             s.sessions(p, 212, 1_790_000_000_000);
         }
-        s.sessions(THIRD, 40, 1_790_000_000_000);
+        s.sessions_from(THIRD, 212, 40, 1_790_000_000_000);
         s.settle();
         Some(s.overview())
     }

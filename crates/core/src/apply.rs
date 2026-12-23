@@ -189,6 +189,9 @@ fn execute(ctx: &Ctx, a: &Action, stamp: &str) -> Result<bool> {
 
 /// Apply `plan`, then record bookkeeping in `state` and save it.
 pub fn apply_plan(ctx: &Ctx, mut plan: Plan, state: &mut State, reason: &str) -> Result<Outcome> {
+    // Before any write: a plan made without what `state.json` knows may add to the index Claude has
+    // open, and the state could not be saved afterwards anyway.
+    state.ensure_readable(&ctx.paths)?;
     let cfg = ctx.config();
     let mut out = Outcome { deferred: plan.deferred_total(), ..Outcome::default() };
     if !plan.actions.is_empty() {
@@ -272,7 +275,8 @@ pub fn apply_plan(ctx: &Ctx, mut plan: Plan, state: &mut State, reason: &str) ->
     Ok(out)
 }
 
-/// Plan and apply until nothing is left (a few rounds at most), under the lock.
+/// Plan and apply under the lock, again (a few rounds at most) when a round did not get to do all
+/// it planned: Desktop changed a file or its account meanwhile.
 pub fn run_sync(ctx: &Ctx, reason: &str) -> Result<(Plan, Outcome)> {
     let _lock = Lock::acquire(ctx, Duration::from_secs(30))?;
     clear_stale_restart_hint(ctx)?;
@@ -280,13 +284,13 @@ pub fn run_sync(ctx: &Ctx, reason: &str) -> Result<(Plan, Outcome)> {
     let mut last = Plan::default();
     for _ in 0..3 {
         let mut state = State::load(&ctx.paths);
+        state.ensure_readable(&ctx.paths)?;
         let (plan, _, _) = build_plan(ctx, None, Some(&state));
-        let had_actions = !plan.actions.is_empty();
         last = plan.clone();
         let outcome = apply_plan(ctx, plan, &mut state, reason)?;
-        let failed = !outcome.errors.is_empty();
+        let settled = outcome.applied_total() == last.actions.len() || !outcome.errors.is_empty();
         total.absorb(outcome);
-        if !had_actions || failed {
+        if settled {
             break;
         }
     }

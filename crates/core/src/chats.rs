@@ -422,16 +422,16 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().to_path_buf();
             let mut paths = Paths::new(root.join("Claude"), root.join("state"));
-            paths.desktop_logs = root.join("logs");
+            paths.desktop_logs = vec![root.join("logs")];
             paths.projects = vec![root.join("projects")];
             paths.claude_settings = root.join("settings.json");
             paths.claude_json = root.join("claude.json");
             fs::create_dir_all(&paths.user_data).unwrap();
-            fs::create_dir_all(&paths.desktop_logs).unwrap();
+            fs::create_dir_all(&paths.desktop_logs[0]).unwrap();
             let ctx = Ctx::new(
                 paths,
                 Config::default(),
-                FakeDesktop { running: Some(running), active: running.then(|| vec![A.0.to_string()]) },
+                FakeDesktop { running: Some(running), active: running.then(|| vec![A.0.to_string()]), ..Default::default() },
                 LogSink::Silent,
             );
             Env { _tmp: tmp, ctx, root }

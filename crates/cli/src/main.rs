@@ -277,7 +277,7 @@ enum Cmd {
     },
     /// Keep syncing (the background agent runs this)
     Watch {
-        /// Seconds between checks
+        /// Seconds between checks (five times as many while Claude is closed)
         #[arg(long, default_value_t = 2.0)]
         interval: f64,
         #[arg(long, hide = true)]
@@ -348,8 +348,15 @@ enum Cmd {
     /// Take an account off the list and forget the sign-in kept for it (its sessions stay)
     #[command(alias = "forget")]
     Remove {
-        /// Its number, alias or email
+        /// Its number, alias or email, or the start of its ID
         account: String,
+        /// Also move the account's sessions to the trash (by default they stay, and the other
+        /// accounts keep their copies either way)
+        #[arg(long)]
+        delete_sessions: bool,
+        /// The default now; kept so that commands written for cc-same keep working
+        #[arg(long, hide = true, conflicts_with = "delete_sessions")]
+        keep_sessions: bool,
         #[arg(short, long)]
         yes: bool,
     },
@@ -551,7 +558,7 @@ fn run(cli: Cli) -> Result<()> {
             switch(&ctx, account.as_deref(), strategy.map(Into::into), json, force)
         }
         Cmd::Add { force } => add(&ctx, force),
-        Cmd::Remove { account, yes } => remove(&ctx, &account, yes),
+        Cmd::Remove { account, delete_sessions, yes, .. } => remove(&ctx, &account, delete_sessions, yes),
         Cmd::Alias { account, name, unset } => alias(&ctx, account.as_deref(), name.as_deref(), unset),
         Cmd::Reset { account, day, time, clear } => {
             reset(&ctx, account.as_deref(), day.as_deref(), time.as_deref(), clear)
@@ -785,6 +792,7 @@ fn groups_restore(ctx: &Ctx, name: &str) -> Result<()> {
 }
 
 fn install(ctx: &Ctx, yes: bool) -> Result<()> {
+    service::ensure_outside_packages()?;
     let (plan, _, _) = plan::build_plan(ctx, None, None);
     let labels = claude_companion_core::scan::account_labels(ctx);
     println!("First sync:");
@@ -827,9 +835,8 @@ fn known_accounts(ctx: &Ctx, roster: &Roster) -> BTreeMap<String, String> {
     known
 }
 
-/// The account `query` names in the list; an account only seen in Claude's session folders is
-/// named in the error, with how to add it.
-fn named(ctx: &Ctx, roster: &Roster, query: &str) -> Result<(String, String)> {
+/// The account `query` names, in the list or only seen in Claude's session folders.
+fn find_account(ctx: &Ctx, roster: &Roster, query: &str) -> Result<(String, String)> {
     match roster.find(query) {
         Ok(slot) => Ok((slot.account.clone(), slot.label())),
         Err(NotFound::Several(names)) => bail!("{query} could be {}", names.join(" or ")),
@@ -840,9 +847,7 @@ fn named(ctx: &Ctx, roster: &Roster, query: &str) -> Result<(String, String)> {
                 .filter(|(id, name)| name.eq_ignore_ascii_case(query) || (query.len() >= 4 && id.starts_with(query)))
                 .collect();
             match others.as_slice() {
-                [(_, name)] => {
-                    bail!("{name} is not in the list yet: sign in to it once in Claude (`claude-companion add`)")
-                }
+                [one] => Ok(one.clone()),
                 [] => bail!("no account called {query} (see `claude-companion accounts`)"),
                 _ => bail!(
                     "{query} could be {}",
@@ -851,6 +856,16 @@ fn named(ctx: &Ctx, roster: &Roster, query: &str) -> Result<(String, String)> {
             }
         }
     }
+}
+
+/// The account `query` names in the list; for one that is not in it yet, the error says how to
+/// add it.
+fn named(ctx: &Ctx, roster: &Roster, query: &str) -> Result<(String, String)> {
+    let (id, name) = find_account(ctx, roster, query)?;
+    if roster.slot(&id).is_none() {
+        bail!("{name} is not in the list yet: sign in to it once in Claude (`claude-companion add`)");
+    }
+    Ok((id, name))
 }
 
 fn name_in(roster: &Roster, account: &str) -> String {
@@ -950,7 +965,10 @@ fn accounts(ctx: &Ctx, json: bool) -> Result<()> {
         .map(|(_, name)| name)
         .collect();
     if !others.is_empty() {
-        println!("\nAlso in your sessions: {} (sign in to them once in Claude to add them).", others.join(", "));
+        println!(
+            "\nAlso in your sessions: {} (sign in to one in Claude to add it, or `claude-companion remove --delete-sessions` it).",
+            others.join(", ")
+        );
     }
     Ok(())
 }
@@ -1028,15 +1046,43 @@ fn add(ctx: &Ctx, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn remove(ctx: &Ctx, query: &str, yes: bool) -> Result<()> {
+fn remove(ctx: &Ctx, query: &str, delete_sessions: bool, yes: bool) -> Result<()> {
     let roster = accounts::observe(ctx);
-    let (id, name) = named(ctx, &roster, query)?;
-    println!("Remove {name} from the list? The sign-in kept for it is forgotten; its sessions stay.");
-    if !yes && !confirm("Remove it?") {
+    // An account only seen in Claude's session folders is not in the list: only its sessions can go.
+    let (id, name) = if delete_sessions { find_account(ctx, &roster, query)? } else { named(ctx, &roster, query)? };
+    let logins = logins::list(ctx);
+    if logins.signed_in.as_ref() == Some(&id) {
+        return Err(accounts::Refused::SignedIn.into());
+    }
+    let states: Vec<_> = scan::discover(ctx, Surface::Code).iter().map(|p| scan::scan_partition(ctx, p)).collect();
+    let has_sessions = states.iter().any(|s| s.part.acct == id);
+    if logins.saved(&id).is_some() {
+        println!("The sign-in kept for {name} is forgotten.");
+    }
+    if has_sessions && !delete_sessions {
+        println!("Its sessions stay (`--delete-sessions` moves them to the trash).");
+    } else if has_sessions {
+        println!(
+            "Its sessions go to the trash for {} days; other accounts keep their copies.",
+            ctx.config().trash_days
+        );
+        if let Some(only) = scan::only_in(&states).get(&id) {
+            println!("Only this account has {only} of them.");
+        }
+    }
+    let question = if delete_sessions && has_sessions {
+        format!("Remove {name} and move its sessions to the trash?")
+    } else {
+        format!("Remove {name}?")
+    };
+    if !yes && !confirm(&question) {
         return Ok(());
     }
-    accounts::remove(ctx, &id)?;
+    let trashed = accounts::remove(ctx, &id, delete_sessions)?;
     println!("Removed {name}. Sign in to it in Claude to add it again.");
+    if let Some(folder) = trashed {
+        println!("Its sessions are in {}", folder.display());
+    }
     Ok(())
 }
 
@@ -1164,6 +1210,9 @@ fn status(ctx: &Ctx) -> Result<()> {
         println!("Agent: v{} (pid {}), last check {}", h.version, h.pid, report::ago(h.heartbeat_at));
     }
     let state = State::load(&ctx.paths);
+    if let Some(why) = &state.unreadable {
+        println!("{} cannot be read ({why}); nothing syncs until it can.", ctx.paths.state_file().display());
+    }
     match &state.last_sync {
         Some(ls) => println!(
             "Last sync: {} ({}): {} change(s), {} error(s), {} waiting for Claude",

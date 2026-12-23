@@ -4,7 +4,7 @@
 // Derived from cc-same under the MIT license; see NOTICE.md and LICENSES/.
 //! Deciding what a sync would do. Reads only.
 
-use crate::config::State;
+use crate::config::{State, GROUP};
 use crate::ctx::Ctx;
 use crate::desktop;
 use crate::merge::{merge_collection, trivially_empty};
@@ -89,6 +89,11 @@ fn choose_winner<'a>(
 fn left_behind(d: &Json) -> BTreeSet<&str> {
     let prior = d.get("priorCliSessionIds").and_then(Value::as_array).into_iter().flatten();
     prior.chain(d.get("preClearCliSessionId")).filter_map(Value::as_str).collect()
+}
+
+/// When a session was deleted (ms), by the latest of its markers.
+fn deleted_at(markers: &[(usize, &Tomb)]) -> Option<i128> {
+    markers.iter().map(|(_, t)| scan::read_tomb(t).0).max()
 }
 
 struct Planner<'a> {
@@ -184,7 +189,7 @@ pub(crate) fn plan_surface(
         }
         let winner = wr.data.clone().unwrap();
 
-        let dead_ts = tombs.get(u).and_then(|l| l.iter().map(|(_, t)| t.ts_ms).max());
+        let dead_ts = tombs.get(u).and_then(|l| deleted_at(l));
         if dead_ts.is_some_and(|ts| ts > wr.mtime_ms()) {
             // Deleted in some account after its last change: remove everywhere (to trash).
             for &(i, r) in &valid {
@@ -207,7 +212,7 @@ pub(crate) fn plan_surface(
                 if e.data.is_none() {
                     continue; // unreadable: never overwrite what we cannot parse
                 }
-                if e.data.as_deref() == Some(&*winner) {
+                if e.data.as_ref() == Some(&winner) {
                     continue; // identical apart from account-bound fields
                 }
             }
@@ -231,7 +236,7 @@ pub(crate) fn plan_surface(
         ids.insert(u.to_string());
         for id in &ids {
             let Some((&tid, lst)) = tombs.get_key_value(id.as_str()) else { continue };
-            if lst.iter().map(|(_, t)| t.ts_ms).max().unwrap() > wr.mtime_ms() {
+            if deleted_at(lst).is_some_and(|ts| ts > wr.mtime_ms()) {
                 continue;
             }
             cleared.insert(tid);
@@ -249,14 +254,12 @@ pub(crate) fn plan_surface(
 
     // Propagate "deleted" markers (they also stop Desktop's importer offering the session).
     for (&tid, lst) in &tombs {
-        if cleared.contains(tid) {
+        if cleared.contains(tid) || lst.len() == members.len() {
             continue;
         }
-        let best = lst
-            .iter()
-            .max_by(|a, b| (a.1.ts_ms, members[a.0].part.key()).cmp(&(b.1.ts_ms, members[b.0].part.key())))
-            .unwrap()
-            .1;
+        let read = lst.iter().map(|(i, t)| (scan::read_tomb(t), members[*i].part.key(), t.mtime_ns));
+        let ((_, raw), _, mtime_ns) = read.max().unwrap();
+        let raw = Arc::new(raw);
         let holders: HashSet<usize> = lst.iter().map(|(i, _)| *i).collect();
         for (i, s) in members.iter().enumerate() {
             if holders.contains(&i) {
@@ -264,8 +267,8 @@ pub(crate) fn plan_surface(
             }
             if pl.can_write(&s.part, true) {
                 let mut a = Action::new(ActionKind::WriteTomb, &s.part, format!("deleted_{tid}"));
-                a.payload = Some(best.raw.clone());
-                a.mtime_ns = Some(best.mtime_ns);
+                a.payload = Some(raw.clone());
+                a.mtime_ns = Some(mtime_ns);
                 a.additive = true;
                 pl.add(a);
             } else {
@@ -315,10 +318,10 @@ fn plan_collections(pl: &mut Planner<'_>, members: &[&PartState], bases: &BTreeM
         have.sort_by(|a, b| (b.1.mtime_ns, members[b.0].part.key()).cmp(&(a.1.mtime_ns, members[a.0].part.key())));
         let inputs: Vec<(&Map<String, Value>, Option<&Value>)> =
             have.iter().map(|(i, c)| (c.data.as_ref().unwrap(), rb.get(&members[*i].part.key()))).collect();
-        let result = merge_collection(&inputs, rb.get("__group__"));
+        let result = merge_collection(&inputs, rb.get(GROUP));
         let payload = Arc::new(dumps_like(&result, have[0].1.indent));
         let mut new_rb = rb.clone();
-        new_rb.insert("__group__".into(), Value::Object(result.clone()));
+        new_rb.insert(GROUP.into(), Value::Object(result.clone()));
         for s in members {
             let key = s.part.key();
             match s.collections.get(rel) {

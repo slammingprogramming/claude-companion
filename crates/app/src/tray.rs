@@ -598,6 +598,8 @@ mod tests {
             usage: None,
             weekly_reset: None,
             has_lists: true,
+            only_here: 0,
+            removable: true,
         }
     }
 
